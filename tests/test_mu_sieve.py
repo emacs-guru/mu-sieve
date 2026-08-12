@@ -207,6 +207,7 @@ def test_parse_classification_accepts_only_expected_json():
         '{"action":"delete","reason":"bad"}',
         '{"action":"trash","reason":""}',
         '{"action":"trash","reason":"bad","extra":true}',
+        '{"action":"keep","action":"trash","reason":"bad"}',
         "```json\\n{\\\"action\\\":\\\"trash\\\",\\\"reason\\\":\\\"bad\\\"}\\n```",
     ):
         with pytest.raises(ValueError):

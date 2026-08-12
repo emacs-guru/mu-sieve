@@ -29,7 +29,7 @@ def build_input(message: Message) -> str:
 
 def parse_classification(value: str) -> Classification:
     try:
-        parsed = json.loads(value)
+        parsed = json.loads(value, object_pairs_hook=_unique_object)
     except json.JSONDecodeError as exc:
         raise ValueError("classification must be JSON") from exc
     if (
@@ -41,6 +41,13 @@ def parse_classification(value: str) -> Classification:
     ):
         raise ValueError("classification must contain a keep/trash action and non-empty reason")
     return Classification(parsed["action"], parsed["reason"])
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("classification JSON must not contain duplicate keys")
+    return result
 
 
 async def classify(message: Message, model: str, base_url: str, policy: str) -> Classification:
