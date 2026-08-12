@@ -251,6 +251,102 @@ def test_main_uses_default_config_path(monkeypatch, tmp_path, config):
     assert loaded == [tmp_path / ".config/mu-sieve/config.toml"]
 
 
+def test_disabled_labels_do_not_validate_or_publish(monkeypatch, capsys, config, sample_message):
+    validate = Mock()
+    publish_rows = Mock()
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: "expired-2fa")
+    monkeypatch.setattr(cli, "validate_publication", validate, raising=False)
+    monkeypatch.setattr(cli, "publish", publish_rows, raising=False)
+
+    assert cli.main(["--config", "config.toml"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "message_id": "<cache@example.com>", "path": "/mail/cache",
+        "subject": "Your login code", "action": "trash",
+        "reason": "expired-2fa", "source": "rule",
+    }
+    validate.assert_not_called()
+    publish_rows.assert_not_called()
+
+
+def test_enabled_labels_validate_before_query(monkeypatch, capsys, config):
+    enabled = replace(config, labels=LabelConfig(True, "review", config.cache.parent / "plans"))
+    monkeypatch.setattr(cli, "load_config", lambda path: enabled)
+    monkeypatch.setattr(cli, "validate_publication", Mock(side_effect=RuntimeError("no mu")), raising=False)
+    monkeypatch.setattr(cli, "find_paths", Mock(side_effect=AssertionError("query ran")))
+
+    assert cli.main(["--config", "config.toml"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "no mu" in captured.err
+
+
+def test_enabled_run_emits_and_publishes_same_rows(monkeypatch, capsys, config, sample_message):
+    enabled = replace(config, labels=LabelConfig(True, "review", config.cache.parent / "plans"))
+    messages = [sample_message, replace(sample_message, path=Path("/mail/two"))]
+    published = []
+    monkeypatch.setattr(cli, "load_config", lambda path: enabled)
+    monkeypatch.setattr(cli, "validate_publication", Mock(), raising=False)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [message.path for message in messages])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: next(message for message in messages if message.path == path))
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: "expired-2fa")
+    run_id = Mock(return_value=PUBLISH_RUN_ID)
+    monkeypatch.setattr(cli, "make_run_id", run_id, raising=False)
+    monkeypatch.setattr(cli, "publish", lambda rows, labels: published.extend(rows), raising=False)
+
+    assert cli.main(["--config", "config.toml"]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows == published
+    assert [row["path"] for row in rows] == ["/mail/cache", "/mail/two"]
+    assert {row["schema_version"] for row in rows} == {1}
+    assert {row["run_id"] for row in rows} == {PUBLISH_RUN_ID}
+    run_id.assert_called_once_with()
+
+
+def test_error_row_is_published_but_exit_is_one(monkeypatch, capsys, config, sample_message):
+    enabled = replace(config, labels=LabelConfig(True, "review", config.cache.parent / "plans"))
+    cache = Mock()
+    cache.get.return_value = None
+    published = []
+
+    async def fail(*args):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(cli, "load_config", lambda path: enabled)
+    monkeypatch.setattr(cli, "validate_publication", Mock(), raising=False)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: None)
+    monkeypatch.setattr(cli, "Cache", lambda path: cache)
+    monkeypatch.setattr(cli, "classify", fail)
+    monkeypatch.setattr(cli, "make_run_id", lambda: PUBLISH_RUN_ID, raising=False)
+    monkeypatch.setattr(cli, "publish", lambda rows, labels: published.extend(rows), raising=False)
+
+    assert cli.main(["--config", "config.toml"]) == 1
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows == published
+    assert rows[0]["source"] == "error"
+    assert rows[0]["action"] == "keep"
+
+
+def test_publication_failure_is_stderr_and_exit_one(monkeypatch, capsys, config, sample_message):
+    enabled = replace(config, labels=LabelConfig(True, "review", config.cache.parent / "plans"))
+    monkeypatch.setattr(cli, "load_config", lambda path: enabled)
+    monkeypatch.setattr(cli, "validate_publication", Mock(), raising=False)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: "expired-2fa")
+    monkeypatch.setattr(cli, "make_run_id", lambda: PUBLISH_RUN_ID, raising=False)
+    monkeypatch.setattr(cli, "publish", Mock(side_effect=RuntimeError("publish failed")), raising=False)
+
+    assert cli.main(["--config", "config.toml"]) == 1
+    captured = capsys.readouterr()
+    assert [json.loads(line) for line in captured.out.splitlines()]
+    assert "publish failed" in captured.err
+
+
 def test_rule_hit_emits_json_without_classifier(monkeypatch, capsys, config, sample_message):
     monkeypatch.setattr(cli, "load_config", lambda path: config)
     monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
