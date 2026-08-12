@@ -1,15 +1,18 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+import json
 from pathlib import Path
 import re
 import subprocess
+from unittest.mock import Mock
 
 import pytest
 
+from mu_sieve import cli
 from mu_sieve.cache import Cache, CachedResult, classification_key
 from mu_sieve.classifier import Classification, build_input, parse_classification
-from mu_sieve.config import RuleConfig, load_config, parse_duration
+from mu_sieve.config import Config, RuleConfig, load_config, parse_duration
 from mu_sieve.mail import Message, MuError, find_paths, read_message
 from mu_sieve.rules import matching_rule
 
@@ -176,6 +179,160 @@ def sample_message() -> Message:
         date=datetime(2026, 8, 10, tzinfo=timezone.utc),
         subject="Your login code", body="Code 123456", attachments=("code.txt",),
     )
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    return Config(
+        query="maildir:/INBOX", model="qwen3.5:2b",
+        base_url="http://127.0.0.1:11434/v1", policy="Trash stale mail.",
+        max_messages=10, body_limit=1000, cache=tmp_path / "cache.sqlite3", rules=(),
+    )
+
+
+def test_rule_hit_emits_json_without_classifier(monkeypatch, capsys, config, sample_message):
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: "expired-2fa")
+    monkeypatch.setattr(cli, "classify", Mock(side_effect=AssertionError("classifier called")))
+
+    assert cli.main(["--config", "config.toml"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["action"] == "trash"
+    assert row["source"] == "rule"
+    assert row["reason"] == "expired-2fa"
+
+
+def test_classifier_failure_keeps_message_and_exits_one(monkeypatch, capsys, config, sample_message):
+    cache = Mock()
+    cache.get.return_value = None
+
+    async def fail(*args):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: None)
+    monkeypatch.setattr(cli, "Cache", lambda path: cache)
+    monkeypatch.setattr(cli, "classify", fail)
+
+    assert cli.main(["--config", "config.toml"]) == 1
+    row = json.loads(capsys.readouterr().out)
+    assert row["action"] == "keep"
+    assert row["source"] == "error"
+    assert "offline" in row["reason"]
+
+
+def test_startup_failure_exits_two_without_stdout(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_config", Mock(side_effect=ValueError("bad config")))
+    assert cli.main(["--config", "bad.toml"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "bad config" in captured.err
+
+
+def test_find_failure_exits_two_without_stdout(monkeypatch, capsys, config):
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", Mock(side_effect=MuError("mu failed")))
+    assert cli.main(["--config", "config.toml"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "mu failed" in captured.err
+
+
+def test_cache_hit_emits_cached_result(monkeypatch, capsys, config, sample_message):
+    cache = Mock()
+    cache.get.return_value = CachedResult("keep", "known sender")
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: None)
+    monkeypatch.setattr(cli, "Cache", lambda path: cache)
+    monkeypatch.setattr(cli, "classify", Mock(side_effect=AssertionError("classifier called")))
+
+    assert cli.main(["--config", "config.toml"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert (row["action"], row["reason"], row["source"]) == (
+        "keep", "known sender", "cache"
+    )
+
+
+def test_llm_miss_is_stored_and_emitted(monkeypatch, capsys, config, sample_message):
+    stored = []
+    cache = Mock()
+    cache.get.return_value = None
+    cache.put.side_effect = lambda key, result: stored.append((key, result))
+
+    async def classify_message(*args):
+        return Classification("trash", "bulk mail")
+
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: None)
+    monkeypatch.setattr(cli, "Cache", lambda path: cache)
+    monkeypatch.setattr(cli, "classify", classify_message)
+
+    assert cli.main(["--config", "config.toml"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert (row["action"], row["reason"], row["source"]) == (
+        "trash", "bulk mail", "llm"
+    )
+    assert stored == [(
+        classification_key(sample_message, config.model, config.policy),
+        CachedResult("trash", "bulk mail"),
+    )]
+
+
+def test_clear_cache_exits_zero_without_scanning_mail(monkeypatch, capsys, config):
+    cache = Mock()
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "Cache", lambda path: cache)
+    monkeypatch.setattr(cli, "find_paths", Mock(side_effect=AssertionError("mu called")))
+
+    assert cli.main(["--config", "config.toml", "--clear-cache"]) == 0
+    assert capsys.readouterr().out == ""
+    cache.clear.assert_called_once_with()
+
+
+def test_cache_failure_emits_error(monkeypatch, capsys, config, sample_message):
+    cache = Mock()
+    cache.get.side_effect = OSError("cache unavailable")
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: None)
+    monkeypatch.setattr(cli, "Cache", lambda path: cache)
+
+    assert cli.main(["--config", "config.toml"]) == 1
+    row = json.loads(capsys.readouterr().out)
+    assert (row["action"], row["source"]) == ("keep", "error")
+    assert "cache unavailable" in row["reason"]
+
+
+def test_message_error_emits_valid_json_and_continues(monkeypatch, capsys, config, sample_message):
+    paths = [Path("/mail/broken"), Path("/mail/good")]
+
+    def read(path, limit):
+        if path == paths[0]:
+            raise OSError("unreadable")
+        return replace(sample_message, path=path)
+
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: paths)
+    monkeypatch.setattr(cli, "read_message", read)
+    monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: "old")
+
+    assert cli.main(["--config", "config.toml"]) == 1
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows[0] == {
+        "message_id": "", "path": "/mail/broken", "subject": "",
+        "action": "keep", "reason": "unreadable", "source": "error",
+    }
+    assert rows[1]["message_id"] == sample_message.message_id
+    assert rows[1]["source"] == "rule"
 
 
 def test_cache_round_trip_and_invalidation(tmp_path: Path, sample_message: Message):
