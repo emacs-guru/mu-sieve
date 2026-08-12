@@ -1,0 +1,43 @@
+* mu-sieve
+
+mu-sieve plans local Maildir cleanup with =mu= and a locally configured Ollama model. It emits JSON Lines with a =keep= or =trash= recommendation for each message; v1 does not move or delete mail.
+
+** Install and run
+
+Install dependencies, create the configuration directory if necessary, and copy the example configuration:
+
+#+begin_src sh
+uv sync
+mkdir -p ~/.config/mu-sieve
+cp example.toml ~/.config/mu-sieve/config.toml
+#+end_src
+
+Edit =~/.config/mu-sieve/config.toml= for the local Ollama model and endpoint, then run:
+
+#+begin_src sh
+uv run mu-sieve
+uv run mu-sieve | jq -c 'select(.action == "trash")'
+uv run mu-sieve --clear-cache
+#+end_src
+
+The =trash= rows are recommendations to review, not performed mutations. =--clear-cache= only clears cached classifications; it does not change Maildir messages.
+
+** Configuration and behavior
+
+The configured query is passed to =mu find=. Rules are evaluated before the model. In each =[[rules]]= entry, every present condition (=older_than=, =subject=, and =body=) must match for the rule to recommend =trash=; omitted conditions do not constrain the match.
+
+The default =body_limit= is 8,000 characters. mu-sieve reads plain-text message parts up to that limit and sends attachment filenames only; it does not include attachment contents.
+
+Classifications are cached using the prompt schema version, message ID, path, sender, recipient, date, subject, truncated body, attachment filenames, configured model, and policy. Change any of those inputs or run =--clear-cache= to avoid using an earlier recommendation.
+
+Exit status =0= means the scan completed (or the cache was cleared), =1= means one or more per-message errors were emitted as JSONL rows with =source: "error"=, and =2= means startup failed, such as an unreadable config or a failed =mu find=. Startup failures write the error to stderr and no JSONL rows.
+
+** Scheduled plan
+
+Use cron only to create a reviewable recommendation file. Substitute your own absolute project path in both locations below:
+
+#+begin_src cron
+0 3 * * * cd /absolute/path/to/mu-sieve && uv run mu-sieve > /absolute/path/to/mu-sieve/mu-sieve.jsonl 2> /absolute/path/to/mu-sieve/mu-sieve.err
+#+end_src
+
+The JSONL output and stderr are deliberately separate. The tool operates locally against the Maildir found by =mu= and the configured local Ollama endpoint; it only produces a plan and never moves or deletes mail.

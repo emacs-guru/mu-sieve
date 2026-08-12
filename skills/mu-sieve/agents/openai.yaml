@@ -1,0 +1,4 @@
+interface:
+  display_name: "mu-sieve"
+  short_description: "Plan local Maildir cleanup safely"
+  default_prompt: "Use $mu-sieve to produce a safe keep/trash plan for my configured mailbox."
