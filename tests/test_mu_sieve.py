@@ -1,8 +1,15 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
+import re
+import subprocess
 
 import pytest
 
-from mu_sieve.config import load_config, parse_duration
+from mu_sieve.config import RuleConfig, load_config, parse_duration
+from mu_sieve.mail import Message, MuError, find_paths, read_message
+from mu_sieve.rules import matching_rule
 
 
 BASE_CONFIG = '''
@@ -70,3 +77,90 @@ def test_rejects_unsafe_endpoint(tmp_path: Path, endpoint: str):
 def test_rejects_invalid_values(tmp_path: Path, extra: str):
     with pytest.raises(ValueError):
         load_config(write_config(tmp_path, BASE_CONFIG + extra))
+
+
+def test_find_paths_reads_colon_prefixed_mu_json(monkeypatch):
+    completed = subprocess.CompletedProcess(
+        [], 0, stdout='[{":path":"/mail/one",":subject":"Code"}]', stderr=""
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: completed)
+    assert find_paths("maildir:/INBOX", 5) == [Path("/mail/one")]
+
+
+@pytest.mark.parametrize(
+    "completed",
+    [
+        subprocess.CompletedProcess([], 1, stdout="", stderr="mu failed"),
+        subprocess.CompletedProcess([], 0, stdout="not json", stderr=""),
+        subprocess.CompletedProcess([], 0, stdout='{"path":"/mail/one"}', stderr=""),
+        subprocess.CompletedProcess([], 0, stdout="[{}]", stderr=""),
+    ],
+)
+def test_find_paths_rejects_failed_or_invalid_mu_output(monkeypatch, completed):
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: completed)
+    with pytest.raises(MuError):
+        find_paths("maildir:/INBOX", 5)
+
+
+def test_read_message_extracts_text_and_attachment_name(tmp_path: Path):
+    raw = EmailMessage()
+    raw["Message-ID"] = "<one@example.com>"
+    raw["From"] = "sender@example.com"
+    raw["To"] = "me@example.com"
+    raw["Date"] = "Tue, 12 Aug 2026 12:00:00 -0400"
+    raw["Subject"] = "Your login code"
+    raw.set_content("Code 123456 and text that will be truncated")
+    raw.add_attachment(b"secret", maintype="application", subtype="octet-stream", filename="code.txt")
+    path = tmp_path / "message"
+    path.write_bytes(raw.as_bytes())
+
+    message = read_message(path, body_limit=20)
+    assert message.message_id == "<one@example.com>"
+    assert message.body == "Code 123456 and text"
+    assert message.attachments == ("code.txt",)
+
+
+def test_read_message_uses_empty_body_when_no_text_part(tmp_path: Path):
+    raw = EmailMessage()
+    raw["Date"] = "Tue, 12 Aug 2026 12:00:00 -0400"
+    raw.add_attachment(b"secret", maintype="application", subtype="octet-stream", filename="code.txt")
+    path = tmp_path / "message"
+    path.write_bytes(raw.as_bytes())
+
+    assert read_message(path, body_limit=20).body == ""
+
+
+def test_read_message_skips_unnamed_text_attachments(tmp_path: Path):
+    raw = EmailMessage()
+    raw["Date"] = "Tue, 12 Aug 2026 12:00:00 -0400"
+    raw.add_attachment("secret attachment")
+    path = tmp_path / "message"
+    path.write_bytes(raw.as_bytes())
+
+    assert read_message(path, body_limit=20).body == ""
+
+
+def test_rules_require_every_present_condition():
+    message = Message(
+        message_id="<one@example.com>", path=Path("/mail/one"),
+        sender="sender@example.com", to="me@example.com",
+        date=datetime(2026, 8, 10, tzinfo=timezone.utc),
+        subject="Your login code", body="Code 123456", attachments=(),
+    )
+    rule = RuleConfig(
+        name="expired-2fa", older_than=timedelta(days=1),
+        subject=re.compile("code", re.I), body=re.compile(r"\b\d{6}\b"),
+    )
+    now = datetime(2026, 8, 12, tzinfo=timezone.utc)
+    assert matching_rule(message, (rule,), now) == "expired-2fa"
+    assert matching_rule(replace(message, body="no digits"), (rule,), now) is None
+
+
+def test_future_message_never_matches_an_age_rule():
+    message = Message(
+        message_id="<one@example.com>", path=Path("/mail/one"),
+        sender="sender@example.com", to="me@example.com",
+        date=datetime(2026, 8, 13), subject="", body="", attachments=(),
+    )
+    rule = RuleConfig(name="old", older_than=timedelta(days=1))
+    assert matching_rule(message, (rule,), datetime(2026, 8, 12, tzinfo=timezone.utc)) is None
