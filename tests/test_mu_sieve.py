@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mu_sieve import classifier, cli
+from mu_sieve import classifier, cli, publication
 from mu_sieve.cache import Cache, CachedResult, classification_key
 from mu_sieve.classifier import Classification, build_input, parse_classification
 from mu_sieve.config import Config, LabelConfig, RuleConfig, load_config, parse_duration
@@ -582,6 +582,9 @@ def _labels(tmp_path: Path, prefix: str = "review") -> LabelConfig:
     return LabelConfig(True, prefix, tmp_path / "plans")
 
 
+PUBLISH_RUN_ID = "20260812T030000Z-7f31"
+
+
 def test_make_run_id_is_utc_and_stable():
     now = datetime(2026, 8, 12, 3, tzinfo=timezone.utc)
     assert make_run_id(now, "7f31") == "20260812T030000Z-7f31"
@@ -659,9 +662,9 @@ def test_publish_writes_verified_plan_and_additive_labels(monkeypatch, tmp_path:
     calls = []
     config = _labels(tmp_path)
     rows = [
-        make_row("run-1", sample_message, Result("trash", "old", "rule")),
-        make_row("run-1", replace(sample_message, path=Path("/mail/error")), Result("keep", "bad", "error")),
-        make_row("run-1", replace(sample_message, path=Path("/mail/keep")), Result("keep", "wanted", "llm")),
+        make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule")),
+        make_row(PUBLISH_RUN_ID, replace(sample_message, path=Path("/mail/error")), Result("keep", "bad", "error")),
+        make_row(PUBLISH_RUN_ID, replace(sample_message, path=Path("/mail/keep")), Result("keep", "wanted", "llm")),
     ]
 
     def mu(*args: str):
@@ -670,13 +673,13 @@ def test_publish_writes_verified_plan_and_additive_labels(monkeypatch, tmp_path:
             content = Path(args[3]).read_text(encoding="utf-8")
             assert "path:/mail/cache" in content
             assert "message-id:<cache@example.com>" in content
-            assert "labels:review-run-run-1,review-run-run-1-trash" in content
-            assert "labels:review-run-run-1,review-run-run-1-error" in content
-            assert "labels:review-run-run-1,review-run-run-1-keep" in content
+            assert f"labels:review-run-{PUBLISH_RUN_ID},review-run-{PUBLISH_RUN_ID}-trash" in content
+            assert f"labels:review-run-{PUBLISH_RUN_ID},review-run-{PUBLISH_RUN_ID}-error" in content
+            assert f"labels:review-run-{PUBLISH_RUN_ID},review-run-{PUBLISH_RUN_ID}-keep" in content
             return _mu_ok()
         if args[:2] == ("labels", "import"):
             return _mu_ok()
-        assert not (config.plan_dir / "pending" / "run-1.jsonl").exists()
+        assert not (config.plan_dir / "pending" / f"{PUBLISH_RUN_ID}.jsonl").exists()
         return _mu_ok('[{":path":"/mail/cache"},{"path":"/mail/error"},{"path":"/mail/keep"}]')
 
     monkeypatch.setattr("mu_sieve.publication._mu", mu)
@@ -684,9 +687,9 @@ def test_publish_writes_verified_plan_and_additive_labels(monkeypatch, tmp_path:
     assert [call[:3] for call in calls] == [
         ("labels", "import", "--dry-run"),
         ("labels", "import", str(calls[1][2])),
-        ("find", "--format=json", "label:review-run-run-1"),
+        ("find", "--format=json", f"label:review-run-{PUBLISH_RUN_ID}"),
     ]
-    assert path == config.plan_dir / "pending" / "run-1.jsonl"
+    assert path == config.plan_dir / "pending" / f"{PUBLISH_RUN_ID}.jsonl"
     assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == rows
     assert not [item for item in path.parent.iterdir() if item != path]
 
@@ -717,11 +720,11 @@ def test_publish_rolls_back_only_this_run_after_import_failure(
 
     monkeypatch.setattr("mu_sieve.publication._mu", mu)
     with pytest.raises(RuntimeError, match=match):
-        publish([make_row("run-1", sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
+        publish([make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
     rollback = calls[-1]
     assert rollback == (
-        "labels", "update", "label:review-run-run-1",
-        "--labels=-review-run-run-1,-review-run-run-1-trash,-review-run-run-1-keep,-review-run-run-1-error",
+        "labels", "update", f"label:review-run-{PUBLISH_RUN_ID}",
+        f"--labels=-review-run-{PUBLISH_RUN_ID},-review-run-{PUBLISH_RUN_ID}-trash,-review-run-{PUBLISH_RUN_ID}-keep,-review-run-{PUBLISH_RUN_ID}-error",
     )
     assert "clear" not in rollback
 
@@ -736,13 +739,78 @@ def test_publish_reports_rollback_failure(monkeypatch, tmp_path: Path, sample_me
 
     monkeypatch.setattr("mu_sieve.publication._mu", mu)
     with pytest.raises(RuntimeError, match="import failed.*rollback failed"):
-        publish([make_row("run-1", sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
+        publish([make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
 
 
 def test_publish_rejects_duplicate_paths_before_mu(monkeypatch, tmp_path: Path, sample_message: Message):
     mu = Mock()
     monkeypatch.setattr("mu_sieve.publication._mu", mu)
-    row = make_row("run-1", sample_message, Result("trash", "old", "rule"))
+    row = make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule"))
     with pytest.raises(ValueError, match="duplicate"):
         publish([row, row], _labels(tmp_path))
     mu.assert_not_called()
+
+
+@pytest.mark.parametrize("run_id", ["run-1", "../escape", "20260812T030000Z-7f31\nnext"])
+def test_publish_rejects_unsafe_run_id_before_mu(monkeypatch, tmp_path: Path, sample_message: Message, run_id: str):
+    mu = Mock()
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    with pytest.raises(ValueError, match="run ID"):
+        publish([make_row(run_id, sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
+    mu.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("path", "/mail/cache\nlabels:injected"), ("message_id", "<cache@example.com>\r\nlabels:injected")],
+)
+def test_publish_rejects_line_injection_before_mu(
+    monkeypatch, tmp_path: Path, sample_message: Message, field: str, value: str
+):
+    mu = Mock()
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    row = make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule"))
+    row[field] = value
+    with pytest.raises(ValueError, match="line"):
+        publish([row], _labels(tmp_path))
+    mu.assert_not_called()
+
+
+def test_publish_rejects_line_injected_label_prefix_before_mu(monkeypatch, tmp_path: Path, sample_message: Message):
+    mu = Mock()
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    row = make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule"))
+    with pytest.raises(ValueError, match="prefix"):
+        publish([row], _labels(tmp_path, "review\nlabels:injected"))
+    mu.assert_not_called()
+
+
+def test_write_temp_removes_partial_file_after_fsync_failure(monkeypatch, tmp_path: Path):
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    monkeypatch.setattr("mu_sieve.publication.os.fsync", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(RuntimeError, match="plan directory"):
+        publication._write_temp(pending, "partial")
+    assert not list(pending.iterdir())
+
+
+def test_publish_rolls_back_after_keyboard_interrupt(monkeypatch, tmp_path: Path, sample_message: Message):
+    calls = []
+
+    def mu(*args: str):
+        calls.append(args)
+        if args[:3] == ("labels", "import", "--dry-run"):
+            return _mu_ok()
+        if args[:2] == ("labels", "import"):
+            return _mu_ok()
+        if args[:2] == ("find", "--format=json"):
+            raise KeyboardInterrupt
+        return _mu_ok()
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    with pytest.raises(KeyboardInterrupt):
+        publish([make_row(PUBLISH_RUN_ID, sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
+    assert calls[-1] == (
+        "labels", "update", f"label:review-run-{PUBLISH_RUN_ID}",
+        f"--labels=-review-run-{PUBLISH_RUN_ID},-review-run-{PUBLISH_RUN_ID}-trash,-review-run-{PUBLISH_RUN_ID}-keep,-review-run-{PUBLISH_RUN_ID}-error",
+    )

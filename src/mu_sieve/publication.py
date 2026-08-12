@@ -14,6 +14,8 @@ from .mail import Message
 
 SCHEMA_VERSION = 1
 _MIN_MU_VERSION = (1, 12, 13)
+_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_RUN_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]+")
 
 
 @dataclass(frozen=True)
@@ -76,25 +78,37 @@ def _directories(plan_dir: Path) -> Path:
 
 
 def _labels(prefix: str, run_id: str) -> tuple[str, str, str, str]:
+    if not isinstance(prefix, str) or not _PREFIX.fullmatch(prefix):
+        raise ValueError("publication has an invalid label prefix")
     run = f"{prefix}-run-{run_id}"
     return run, f"{run}-trash", f"{run}-keep", f"{run}-error"
 
 
 def _write_temp(pending: Path, contents: str) -> Path:
+    path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", delete=False, dir=pending
         ) as file:
+            path = Path(file.name)
             file.write(contents)
             file.flush()
             os.fsync(file.fileno())
-            return Path(file.name)
-    except OSError as exc:
-        raise RuntimeError(f"plan directory is not writable: {exc}") from exc
+            return path
+    except BaseException as exc:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            raise RuntimeError(f"plan directory is not writable: {exc}") from exc
+        raise
 
 
 def validate_publication(config: LabelConfig) -> None:
     pending = _directories(config.plan_dir)
+    _labels(config.prefix, "20260812T030000Z-7f31")
     probe = _write_temp(
         pending,
         "path:/__mu_sieve_nonexistent_probe__\n"
@@ -125,20 +139,22 @@ def _rows(rows: list[dict[str, object]]) -> tuple[str, set[str]]:
         action = row.get("action")
         source = row.get("source")
         message_id = row.get("message_id")
-        if not isinstance(value, str) or not value:
+        if not isinstance(value, str) or not _RUN_ID.fullmatch(value):
             raise ValueError("publication row has an invalid run ID")
         if run_id and value != run_id:
             raise ValueError("publication rows must share a run ID")
         run_id = value
-        if not isinstance(path, str) or not Path(path).is_absolute():
+        if not isinstance(path, str) or "\r" in path or "\n" in path:
+            raise ValueError("publication row has an invalid path line")
+        if not Path(path).is_absolute():
             raise ValueError("publication row has a non-absolute path")
         if path in paths:
             raise ValueError("publication rows have duplicate paths")
         paths.add(path)
         if action not in {"keep", "trash"} or source not in {"rule", "llm", "cache", "error"}:
             raise ValueError("publication row has an invalid action or source")
-        if not isinstance(message_id, str):
-            raise ValueError("publication row has an invalid message ID")
+        if not isinstance(message_id, str) or "\r" in message_id or "\n" in message_id:
+            raise ValueError("publication row has an invalid message ID line")
     return run_id, paths
 
 
@@ -202,7 +218,7 @@ def publish(rows: list[dict[str, object]], config: LabelConfig) -> Path:
         final_path = pending / f"{run_id}.jsonl"
         os.replace(temp_jsonl, final_path)
         return final_path
-    except Exception as exc:
+    except BaseException as exc:
         if import_started:
             try:
                 _rollback(run, labels)
