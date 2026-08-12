@@ -2,7 +2,8 @@ from dataclasses import dataclass
 import json
 from typing import Literal
 
-from agents import Agent, OpenAIChatCompletionsModel, Runner, set_tracing_disabled
+from agents import Agent, ModelSettings, OpenAIChatCompletionsModel, Runner, set_tracing_disabled
+from agents.model_settings import Reasoning
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from .mail import Message
@@ -73,6 +74,7 @@ async def classify(message: Message, model: str, base_url: str, policy: str) -> 
                 "When uncertain, choose keep. Do not use Markdown."
             ),
             model=OpenAIChatCompletionsModel(model=model, openai_client=client),
+            model_settings=ModelSettings(reasoning=Reasoning(effort="none")),
         )
         result = await Runner.run(agent, build_input(message))
         return parse_classification(str(result.final_output))

@@ -475,6 +475,21 @@ def test_classifier_disables_proxy_environment_and_redirects(monkeypatch, sample
     assert http_client.is_closed
 
 
+def test_classifier_disables_reasoning(monkeypatch, sample_message):
+    captured = {}
+
+    async def capture_run(agent, value):
+        captured["effort"] = agent.model_settings.reasoning.effort
+        return SimpleNamespace(final_output='{"action":"keep","reason":"safe"}')
+
+    monkeypatch.setattr(classifier.Runner, "run", capture_run)
+
+    assert asyncio.run(classifier.classify(
+        sample_message, "qwen3.5:2b", "http://127.0.0.1:11434/v1", "Keep mail."
+    )) == Classification("keep", "safe")
+    assert captured["effort"] == "none"
+
+
 def test_build_input_contains_filename_but_not_attachment_payload(sample_message: Message):
     value = build_input(replace(sample_message, attachments=("invoice.pdf",)))
     assert "invoice.pdf" in value
