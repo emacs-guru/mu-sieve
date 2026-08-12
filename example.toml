@@ -1,0 +1,13 @@
+query = "maildir:/INBOX"
+model = "qwen3.5:2b"
+base_url = "http://127.0.0.1:11434/v1"
+policy = "Trash stale disposable mail."
+max_messages = 100
+body_limit = 8000
+cache = "~/.cache/mu-sieve/cache.sqlite3"
+
+[[rules]]
+name = "expired-2fa"
+older_than = "1d"
+subject = "(?i)code"
+body = "\\b\\d{6}\\b"

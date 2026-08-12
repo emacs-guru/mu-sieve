@@ -1,0 +1,19 @@
+[project]
+name = "mu-sieve"
+version = "0.1.0"
+description = "Plan local Maildir cleanup with mu and a local LLM"
+requires-python = ">=3.11"
+dependencies = ["openai-agents"]
+
+[project.scripts]
+mu-sieve = "mu_sieve.cli:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
