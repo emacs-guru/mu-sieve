@@ -16,6 +16,7 @@ from mu_sieve.cache import Cache, CachedResult, classification_key
 from mu_sieve.classifier import Classification, build_input, parse_classification
 from mu_sieve.config import Config, LabelConfig, RuleConfig, load_config, parse_duration
 from mu_sieve.mail import Message, MuError, find_paths, read_message
+from mu_sieve.publication import Result, make_row, make_run_id, publish, validate_publication
 from mu_sieve.rules import matching_rule
 
 
@@ -571,3 +572,177 @@ def test_build_input_contains_filename_but_not_attachment_payload(sample_message
     value = build_input(replace(sample_message, attachments=("invoice.pdf",)))
     assert "invoice.pdf" in value
     assert "attachment secret" not in value
+
+
+def _mu_ok(stdout: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+
+
+def _labels(tmp_path: Path, prefix: str = "review") -> LabelConfig:
+    return LabelConfig(True, prefix, tmp_path / "plans")
+
+
+def test_make_run_id_is_utc_and_stable():
+    now = datetime(2026, 8, 12, 3, tzinfo=timezone.utc)
+    assert make_run_id(now, "7f31") == "20260812T030000Z-7f31"
+
+
+def test_make_row_has_schema_and_run_identity(sample_message: Message):
+    row = make_row("run-1", sample_message, Result("trash", "stale", "rule"))
+    assert row == {
+        "schema_version": 1,
+        "run_id": "run-1",
+        "message_id": "<cache@example.com>",
+        "path": "/mail/cache",
+        "subject": "Your login code",
+        "action": "trash",
+        "reason": "stale",
+        "source": "rule",
+    }
+
+
+def test_validate_publication_rejects_old_mu(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(
+        "mu_sieve.publication._mu", lambda *args: _mu_ok("mu 1.12.12\n")
+    )
+    with pytest.raises(RuntimeError, match="1.12.13"):
+        validate_publication(_labels(tmp_path))
+
+
+def test_validate_publication_accepts_supported_mu_and_dry_runs_probe(monkeypatch, tmp_path: Path):
+    calls = []
+
+    def mu(*args: str):
+        calls.append(args)
+        return _mu_ok("mu 1.12.15\n" if args == ("--version",) else "")
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    config = _labels(tmp_path)
+    validate_publication(config)
+    assert calls[:2] == [("--version",), ("labels", "import", "--help")]
+    assert calls[2][:3] == ("labels", "import", "--dry-run")
+    assert not list((config.plan_dir / "pending").iterdir())
+
+
+def test_validate_publication_rejects_missing_import_support(monkeypatch, tmp_path: Path):
+    def mu(*args: str):
+        return _mu_ok("mu 1.12.15\n") if args == ("--version",) else subprocess.CompletedProcess([], 1, "", "missing")
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    with pytest.raises(RuntimeError, match="labels import"):
+        validate_publication(_labels(tmp_path))
+
+
+def test_validate_publication_rejects_failed_prefix_probe(monkeypatch, tmp_path: Path):
+    def mu(*args: str):
+        if args == ("--version",):
+            return _mu_ok("mu 1.12.15\n")
+        if args == ("labels", "import", "--help"):
+            return _mu_ok()
+        return _mu_ok("IMPORT FAILED: bad label")
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    with pytest.raises(RuntimeError, match="prefix"):
+        validate_publication(_labels(tmp_path))
+
+
+def test_validate_publication_rejects_unwritable_plan_directory(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(
+        "mu_sieve.publication.tempfile.NamedTemporaryFile",
+        Mock(side_effect=OSError("permission denied")),
+    )
+    with pytest.raises(RuntimeError, match="plan directory"):
+        validate_publication(_labels(tmp_path))
+
+
+def test_publish_writes_verified_plan_and_additive_labels(monkeypatch, tmp_path: Path, sample_message: Message):
+    calls = []
+    config = _labels(tmp_path)
+    rows = [
+        make_row("run-1", sample_message, Result("trash", "old", "rule")),
+        make_row("run-1", replace(sample_message, path=Path("/mail/error")), Result("keep", "bad", "error")),
+        make_row("run-1", replace(sample_message, path=Path("/mail/keep")), Result("keep", "wanted", "llm")),
+    ]
+
+    def mu(*args: str):
+        calls.append(args)
+        if args[:3] == ("labels", "import", "--dry-run"):
+            content = Path(args[3]).read_text(encoding="utf-8")
+            assert "path:/mail/cache" in content
+            assert "message-id:<cache@example.com>" in content
+            assert "labels:review-run-run-1,review-run-run-1-trash" in content
+            assert "labels:review-run-run-1,review-run-run-1-error" in content
+            assert "labels:review-run-run-1,review-run-run-1-keep" in content
+            return _mu_ok()
+        if args[:2] == ("labels", "import"):
+            return _mu_ok()
+        assert not (config.plan_dir / "pending" / "run-1.jsonl").exists()
+        return _mu_ok('[{":path":"/mail/cache"},{"path":"/mail/error"},{"path":"/mail/keep"}]')
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    path = publish(rows, config)
+    assert [call[:3] for call in calls] == [
+        ("labels", "import", "--dry-run"),
+        ("labels", "import", str(calls[1][2])),
+        ("find", "--format=json", "label:review-run-run-1"),
+    ]
+    assert path == config.plan_dir / "pending" / "run-1.jsonl"
+    assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == rows
+    assert not [item for item in path.parent.iterdir() if item != path]
+
+
+@pytest.mark.parametrize(
+    ("stage", "failure", "match"),
+    [
+        ("import", lambda: subprocess.CompletedProcess([], 1, "", "broken"), "import failed"),
+        ("import", lambda: _mu_ok("import failed: broken"), "import failed"),
+        ("find", lambda: _mu_ok('[{":path":"/mail/other"}]'), "verification"),
+        ("find", lambda: _mu_ok('[{":path":"/mail/cache"},{":path":"/mail/other"}]'), "verification"),
+    ],
+)
+def test_publish_rolls_back_only_this_run_after_import_failure(
+    monkeypatch, tmp_path: Path, sample_message: Message, stage: str, failure, match: str
+):
+    calls = []
+
+    def mu(*args: str):
+        calls.append(args)
+        if args[:3] == ("labels", "import", "--dry-run"):
+            return _mu_ok()
+        if args[:2] == ("labels", "import"):
+            return failure() if stage == "import" else _mu_ok()
+        if args[:2] == ("find", "--format=json"):
+            return failure() if stage == "find" else _mu_ok()
+        return _mu_ok()
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    with pytest.raises(RuntimeError, match=match):
+        publish([make_row("run-1", sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
+    rollback = calls[-1]
+    assert rollback == (
+        "labels", "update", "label:review-run-run-1",
+        "--labels=-review-run-run-1,-review-run-run-1-trash,-review-run-run-1-keep,-review-run-run-1-error",
+    )
+    assert "clear" not in rollback
+
+
+def test_publish_reports_rollback_failure(monkeypatch, tmp_path: Path, sample_message: Message):
+    def mu(*args: str):
+        if args[:3] == ("labels", "import", "--dry-run"):
+            return _mu_ok()
+        if args[:2] == ("labels", "import"):
+            return subprocess.CompletedProcess([], 1, "", "import broken")
+        return subprocess.CompletedProcess([], 1, "", "rollback broken")
+
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    with pytest.raises(RuntimeError, match="import failed.*rollback failed"):
+        publish([make_row("run-1", sample_message, Result("trash", "old", "rule"))], _labels(tmp_path))
+
+
+def test_publish_rejects_duplicate_paths_before_mu(monkeypatch, tmp_path: Path, sample_message: Message):
+    mu = Mock()
+    monkeypatch.setattr("mu_sieve.publication._mu", mu)
+    row = make_row("run-1", sample_message, Result("trash", "old", "rule"))
+    with pytest.raises(ValueError, match="duplicate"):
+        publish([row, row], _labels(tmp_path))
+    mu.assert_not_called()
