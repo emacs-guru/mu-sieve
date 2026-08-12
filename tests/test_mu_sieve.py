@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -5,11 +6,12 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from mu_sieve import cli
+from mu_sieve import classifier, cli
 from mu_sieve.cache import Cache, CachedResult, classification_key
 from mu_sieve.classifier import Classification, build_input, parse_classification
 from mu_sieve.config import Config, RuleConfig, load_config, parse_duration
@@ -107,7 +109,9 @@ def test_find_paths_rejects_failed_or_invalid_mu_output(monkeypatch, completed):
         find_paths("maildir:/INBOX", 5)
 
 
-def test_read_message_extracts_text_and_attachment_name(tmp_path: Path):
+def test_read_message_extracts_text_and_attachment_name_without_decoding_attachment(
+    monkeypatch, tmp_path: Path
+):
     raw = EmailMessage()
     raw["Message-ID"] = "<one@example.com>"
     raw["From"] = "sender@example.com"
@@ -118,6 +122,15 @@ def test_read_message_extracts_text_and_attachment_name(tmp_path: Path):
     raw.add_attachment(b"secret", maintype="application", subtype="octet-stream", filename="code.txt")
     path = tmp_path / "message"
     path.write_bytes(raw.as_bytes())
+
+    get_content = EmailMessage.get_content
+
+    def reject_attachment_decode(part, *args, **kwargs):
+        if part.get_filename() == "code.txt":
+            raise AssertionError("attachment payload decoded")
+        return get_content(part, *args, **kwargs)
+
+    monkeypatch.setattr(EmailMessage, "get_content", reject_attachment_decode)
 
     message = read_message(path, body_limit=20)
     assert message.message_id == "<one@example.com>"
@@ -190,18 +203,35 @@ def config(tmp_path: Path) -> Config:
     )
 
 
+def test_main_uses_default_config_path(monkeypatch, tmp_path, config):
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        return config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "load_config", load)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [])
+
+    assert cli.main([]) == 0
+    assert loaded == [tmp_path / ".config/mu-sieve/config.toml"]
+
+
 def test_rule_hit_emits_json_without_classifier(monkeypatch, capsys, config, sample_message):
     monkeypatch.setattr(cli, "load_config", lambda path: config)
     monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
     monkeypatch.setattr(cli, "read_message", lambda path, limit: sample_message)
     monkeypatch.setattr(cli, "matching_rule", lambda message, rules, now: "expired-2fa")
+    monkeypatch.setattr(cli, "Cache", Mock(side_effect=AssertionError("cache constructed")))
     monkeypatch.setattr(cli, "classify", Mock(side_effect=AssertionError("classifier called")))
 
     assert cli.main(["--config", "config.toml"]) == 0
-    row = json.loads(capsys.readouterr().out)
-    assert row["action"] == "trash"
-    assert row["source"] == "rule"
-    assert row["reason"] == "expired-2fa"
+    assert capsys.readouterr().out == (
+        '{"message_id": "<cache@example.com>", "path": "/mail/cache", '
+        '"subject": "Your login code", "action": "trash", '
+        '"reason": "expired-2fa", "source": "rule"}\n'
+    )
 
 
 def test_classifier_failure_keeps_message_and_exits_one(monkeypatch, capsys, config, sample_message):
@@ -223,6 +253,7 @@ def test_classifier_failure_keeps_message_and_exits_one(monkeypatch, capsys, con
     assert row["action"] == "keep"
     assert row["source"] == "error"
     assert "offline" in row["reason"]
+    cache.put.assert_not_called()
 
 
 def test_startup_failure_exits_two_without_stdout(monkeypatch, capsys):
@@ -231,6 +262,17 @@ def test_startup_failure_exits_two_without_stdout(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "bad config" in captured.err
+
+
+def test_startup_diagnostic_is_one_line_and_truncated(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli, "load_config", Mock(side_effect=ValueError("bad\nconfig " + "x" * 600))
+    )
+
+    assert cli.main(["--config", "bad.toml"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "mu-sieve: bad config " + "x" * 489 + "\n"
 
 
 def test_find_failure_exits_two_without_stdout(monkeypatch, capsys, config):
@@ -335,6 +377,22 @@ def test_message_error_emits_valid_json_and_continues(monkeypatch, capsys, confi
     assert rows[1]["source"] == "rule"
 
 
+def test_message_diagnostic_is_one_line_and_truncated(
+    monkeypatch, capsys, config, sample_message
+):
+    monkeypatch.setattr(cli, "load_config", lambda path: config)
+    monkeypatch.setattr(cli, "find_paths", lambda query, limit: [sample_message.path])
+    monkeypatch.setattr(
+        cli, "read_message",
+        Mock(side_effect=OSError("unreadable\nmessage " + "x" * 600)),
+    )
+
+    assert cli.main(["--config", "config.toml"]) == 1
+    output = capsys.readouterr().out
+    assert len(output.splitlines()) == 1
+    assert json.loads(output)["reason"] == "unreadable message " + "x" * 481
+
+
 def test_cache_round_trip_and_invalidation(tmp_path: Path, sample_message: Message):
     cache = Cache(tmp_path / "cache.sqlite3")
     key = classification_key(sample_message, "qwen3.5:2b", "policy one")
@@ -369,6 +427,52 @@ def test_parse_classification_accepts_only_expected_json():
     ):
         with pytest.raises(ValueError):
             parse_classification(value)
+
+
+def test_parse_classification_strips_reason():
+    assert parse_classification(
+        '{"action":"keep","reason":"  short diagnostic  "}'
+    ) == Classification("keep", "short diagnostic")
+
+
+@pytest.mark.parametrize("reason", [" \t ", "first\nsecond", "first\rsecond"])
+def test_parse_classification_rejects_blank_or_multiline_reason(reason: str):
+    with pytest.raises(ValueError):
+        parse_classification(json.dumps({"action": "keep", "reason": reason}))
+
+
+def test_parse_classification_enforces_reason_length_boundary():
+    assert parse_classification(
+        json.dumps({"action": "keep", "reason": "x" * 500})
+    ) == Classification("keep", "x" * 500)
+    with pytest.raises(ValueError):
+        parse_classification(json.dumps({"action": "keep", "reason": "x" * 501}))
+
+
+def test_classifier_disables_proxy_environment_and_redirects(monkeypatch, sample_message):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    captured = {}
+    async_openai = classifier.AsyncOpenAI
+
+    def capture_client(**kwargs):
+        captured.update(kwargs)
+        return async_openai(**kwargs)
+
+    async def classify_without_network(agent, value):
+        return SimpleNamespace(final_output='{"action":"keep","reason":"safe"}')
+
+    monkeypatch.setattr(classifier, "AsyncOpenAI", capture_client)
+    monkeypatch.setattr(classifier.Runner, "run", classify_without_network)
+
+    assert asyncio.run(classifier.classify(
+        sample_message, "qwen3.5:2b", "http://127.0.0.1:11434/v1", "Keep mail."
+    )) == Classification("keep", "safe")
+    http_client = captured["http_client"]
+    assert http_client.trust_env is False
+    assert http_client.follow_redirects is False
+    assert http_client.is_closed
 
 
 def test_build_input_contains_filename_but_not_attachment_payload(sample_message: Message):

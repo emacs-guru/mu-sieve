@@ -3,9 +3,12 @@ import json
 from typing import Literal
 
 from agents import Agent, OpenAIChatCompletionsModel, Runner, set_tracing_disabled
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from .mail import Message
+
+
+MAX_REASON_LENGTH = 500
 
 
 @dataclass(frozen=True)
@@ -37,10 +40,14 @@ def parse_classification(value: str) -> Classification:
         or set(parsed) != {"action", "reason"}
         or parsed.get("action") not in {"keep", "trash"}
         or not isinstance(parsed.get("reason"), str)
-        or not parsed["reason"]
     ):
         raise ValueError("classification must contain a keep/trash action and non-empty reason")
-    return Classification(parsed["action"], parsed["reason"])
+    reason = parsed["reason"].strip()
+    if not reason or len(reason) > MAX_REASON_LENGTH or reason.splitlines() != [reason]:
+        raise ValueError(
+            f"classification reason must be one non-empty line of at most {MAX_REASON_LENGTH} characters"
+        )
+    return Classification(parsed["action"], reason)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -52,7 +59,11 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 async def classify(message: Message, model: str, base_url: str, policy: str) -> Classification:
     set_tracing_disabled(True)
-    client = AsyncOpenAI(base_url=base_url, api_key="ollama")
+    client = AsyncOpenAI(
+        base_url=base_url,
+        api_key="ollama",
+        http_client=DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False),
+    )
     try:
         agent = Agent(
             name="Mail classifier",
