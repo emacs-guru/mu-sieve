@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from mu_sieve.cache import Cache, CachedResult, classification_key
 from mu_sieve.config import RuleConfig, load_config, parse_duration
 from mu_sieve.mail import Message, MuError, find_paths, read_message
 from mu_sieve.rules import matching_rule
@@ -164,3 +165,34 @@ def test_future_message_never_matches_an_age_rule():
     )
     rule = RuleConfig(name="old", older_than=timedelta(days=1))
     assert matching_rule(message, (rule,), datetime(2026, 8, 12, tzinfo=timezone.utc)) is None
+
+
+@pytest.fixture
+def sample_message() -> Message:
+    return Message(
+        message_id="<cache@example.com>", path=Path("/mail/cache"),
+        sender="sender@example.com", to="me@example.com",
+        date=datetime(2026, 8, 10, tzinfo=timezone.utc),
+        subject="Your login code", body="Code 123456", attachments=("code.txt",),
+    )
+
+
+def test_cache_round_trip_and_invalidation(tmp_path: Path, sample_message: Message):
+    cache = Cache(tmp_path / "cache.sqlite3")
+    key = classification_key(sample_message, "qwen3.5:2b", "policy one")
+    assert cache.get(key) is None
+    cache.put(key, CachedResult("trash", "stale promotion"))
+    assert cache.get(key) == CachedResult("trash", "stale promotion")
+    assert classification_key(sample_message, "qwen3.5:2b", "policy two") != key
+    assert classification_key(
+        replace(sample_message, body="different body"), "qwen3.5:2b", "policy one"
+    ) != key
+    assert classification_key(
+        replace(sample_message, attachments=("different.txt",)), "qwen3.5:2b", "policy one"
+    ) != key
+    assert classification_key(sample_message, "different-model", "policy one") != key
+    raw_cache = (tmp_path / "cache.sqlite3").read_bytes()
+    assert sample_message.body.encode() not in raw_cache
+    assert sample_message.attachments[0].encode() not in raw_cache
+    cache.clear()
+    assert cache.get(key) is None
