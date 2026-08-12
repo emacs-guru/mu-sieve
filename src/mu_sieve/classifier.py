@@ -1,0 +1,62 @@
+from dataclasses import dataclass
+import json
+from typing import Literal
+
+from agents import Agent, OpenAIChatCompletionsModel, Runner, set_tracing_disabled
+from openai import AsyncOpenAI
+
+from .mail import Message
+
+
+@dataclass(frozen=True)
+class Classification:
+    action: Literal["keep", "trash"]
+    reason: str
+
+
+def build_input(message: Message) -> str:
+    return "\n".join(
+        (
+            f"From: {message.sender}",
+            f"To: {message.to}",
+            f"Date: {message.date.isoformat()}",
+            f"Subject: {message.subject}",
+            f"Attachments: {', '.join(message.attachments)}",
+            f"Body: {message.body}",
+        )
+    )
+
+
+def parse_classification(value: str) -> Classification:
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError("classification must be JSON") from exc
+    if (
+        not isinstance(parsed, dict)
+        or set(parsed) != {"action", "reason"}
+        or parsed.get("action") not in {"keep", "trash"}
+        or not isinstance(parsed.get("reason"), str)
+        or not parsed["reason"]
+    ):
+        raise ValueError("classification must contain a keep/trash action and non-empty reason")
+    return Classification(parsed["action"], parsed["reason"])
+
+
+async def classify(message: Message, model: str, base_url: str, policy: str) -> Classification:
+    set_tracing_disabled(True)
+    client = AsyncOpenAI(base_url=base_url, api_key="ollama")
+    try:
+        agent = Agent(
+            name="Mail classifier",
+            instructions=(
+                policy
+                + "\nReturn exactly one JSON object with action keep or trash and a short reason. "
+                "When uncertain, choose keep. Do not use Markdown."
+            ),
+            model=OpenAIChatCompletionsModel(model=model, openai_client=client),
+        )
+        result = await Runner.run(agent, build_input(message))
+        return parse_classification(str(result.final_output))
+    finally:
+        await client.close()

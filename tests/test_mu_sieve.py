@@ -8,6 +8,7 @@ import subprocess
 import pytest
 
 from mu_sieve.cache import Cache, CachedResult, classification_key
+from mu_sieve.classifier import Classification, build_input, parse_classification
 from mu_sieve.config import RuleConfig, load_config, parse_duration
 from mu_sieve.mail import Message, MuError, find_paths, read_message
 from mu_sieve.rules import matching_rule
@@ -196,3 +197,23 @@ def test_cache_round_trip_and_invalidation(tmp_path: Path, sample_message: Messa
     assert sample_message.attachments[0].encode() not in raw_cache
     cache.clear()
     assert cache.get(key) is None
+
+
+def test_parse_classification_accepts_only_expected_json():
+    assert parse_classification('{"action":"trash","reason":"expired code"}') == Classification(
+        "trash", "expired code"
+    )
+    for value in (
+        '{"action":"delete","reason":"bad"}',
+        '{"action":"trash","reason":""}',
+        '{"action":"trash","reason":"bad","extra":true}',
+        "```json\\n{\\\"action\\\":\\\"trash\\\",\\\"reason\\\":\\\"bad\\\"}\\n```",
+    ):
+        with pytest.raises(ValueError):
+            parse_classification(value)
+
+
+def test_build_input_contains_filename_but_not_attachment_payload(sample_message: Message):
+    value = build_input(replace(sample_message, attachments=("invoice.pdf",)))
+    assert "invoice.pdf" in value
+    assert "attachment secret" not in value
