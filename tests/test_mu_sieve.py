@@ -450,12 +450,20 @@ def test_parse_classification_accepts_only_expected_json():
     assert parse_classification('{"action":"trash","reason":"expired code"}') == Classification(
         "trash", "expired code"
     )
+    assert parse_classification(
+        '```json\n{"action":"trash","reason":"expired code"}\n```'
+    ) == Classification("trash", "expired code")
+    assert parse_classification(
+        '```\n{"action":"keep","reason":"important"}\n```'
+    ) == Classification("keep", "important")
     for value in (
         '{"action":"delete","reason":"bad"}',
         '{"action":"trash","reason":""}',
         '{"action":"trash","reason":"bad","extra":true}',
         '{"action":"keep","action":"trash","reason":"bad"}',
-        "```json\\n{\\\"action\\\":\\\"trash\\\",\\\"reason\\\":\\\"bad\\\"}\\n```",
+        'before\n```json\n{"action":"trash","reason":"bad"}\n```',
+        '```python\n{"action":"trash","reason":"bad"}\n```',
+        '```json\n{"action":"trash","reason":"bad"}\n```\nafter',
     ):
         with pytest.raises(ValueError):
             parse_classification(value)
@@ -520,6 +528,43 @@ def test_classifier_disables_reasoning(monkeypatch, sample_message):
         sample_message, "qwen3.5:2b", "http://127.0.0.1:11434/v1", "Keep mail."
     )) == Classification("keep", "safe")
     assert captured["effort"] == "none"
+
+
+def test_classifier_repairs_invalid_json_once(monkeypatch, sample_message):
+    outputs = iter((
+        "The message is promotional, so trash it.",
+        '{"action":"trash","reason":"promotional campaign"}',
+    ))
+    inputs = []
+
+    async def capture_run(agent, value):
+        inputs.append(value)
+        return SimpleNamespace(final_output=next(outputs))
+
+    monkeypatch.setattr(classifier.Runner, "run", capture_run)
+
+    assert asyncio.run(classifier.classify(
+        sample_message, "qwen3.5:2b", "http://127.0.0.1:11434/v1", "Keep mail."
+    )) == Classification("trash", "promotional campaign")
+    assert len(inputs) == 2
+    assert "The message is promotional, so trash it." in inputs[1]
+
+
+def test_classifier_stops_after_failed_repair(monkeypatch, sample_message):
+    calls = 0
+
+    async def invalid_run(agent, value):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(final_output="not json")
+
+    monkeypatch.setattr(classifier.Runner, "run", invalid_run)
+
+    with pytest.raises(ValueError, match="classification must be JSON"):
+        asyncio.run(classifier.classify(
+            sample_message, "qwen3.5:2b", "http://127.0.0.1:11434/v1", "Keep mail."
+        ))
+    assert calls == 2
 
 
 def test_build_input_contains_filename_but_not_attachment_payload(sample_message: Message):
