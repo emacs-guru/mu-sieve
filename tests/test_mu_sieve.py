@@ -14,7 +14,7 @@ import pytest
 from mu_sieve import classifier, cli
 from mu_sieve.cache import Cache, CachedResult, classification_key
 from mu_sieve.classifier import Classification, build_input, parse_classification
-from mu_sieve.config import Config, RuleConfig, load_config, parse_duration
+from mu_sieve.config import Config, LabelConfig, RuleConfig, load_config, parse_duration
 from mu_sieve.mail import Message, MuError, find_paths, read_message
 from mu_sieve.rules import matching_rule
 
@@ -45,6 +45,38 @@ body = "\\\\b\\\\d{6}\\\\b"
     assert config.body_limit == 8000
     assert config.rules[0].name == "expired-2fa"
     assert config.rules[0].older_than == parse_duration("1d")
+
+
+def test_label_config_defaults(tmp_path: Path):
+    config = load_config(write_config(tmp_path, BASE_CONFIG))
+    assert config.labels.enabled is False
+    assert config.labels.prefix == "mu-sieve"
+    assert config.labels.plan_dir.name == "plans"
+
+
+def test_label_config_expands_path(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = load_config(write_config(tmp_path, BASE_CONFIG + '''
+[labels]
+enabled = true
+prefix = "review"
+plan_dir = "~/.state/review"
+'''))
+    assert config.labels == LabelConfig(True, "review", tmp_path / ".state/review")
+
+
+def test_label_config_rejects_unknown_keys(tmp_path: Path):
+    with pytest.raises(ValueError, match="unknown label keys"):
+        load_config(write_config(tmp_path, BASE_CONFIG + '''
+[labels]
+unknown = true
+'''))
+
+
+@pytest.mark.parametrize("prefix", ["", "has space", "x/y", "x,y"])
+def test_rejects_invalid_label_prefix(tmp_path: Path, prefix: str):
+    with pytest.raises(ValueError, match="prefix"):
+        load_config(write_config(tmp_path, BASE_CONFIG + f'\n[labels]\nprefix = "{prefix}"\n'))
 
 
 @pytest.mark.parametrize("value", ["", "0d", "1w", "day", "-1h"])

@@ -15,6 +15,17 @@ class RuleConfig:
     body: re.Pattern[str] | None = None
 
 
+def default_plan_dir() -> Path:
+    return Path.home() / ".local/state/mu-sieve/plans"
+
+
+@dataclass(frozen=True)
+class LabelConfig:
+    enabled: bool = False
+    prefix: str = "mu-sieve"
+    plan_dir: Path = default_plan_dir()
+
+
 @dataclass(frozen=True)
 class Config:
     query: str
@@ -25,6 +36,7 @@ class Config:
     body_limit: int
     cache: Path
     rules: tuple[RuleConfig, ...]
+    labels: LabelConfig = LabelConfig()
 
 
 def parse_duration(value: str) -> timedelta:
@@ -41,7 +53,9 @@ def load_config(path: Path) -> Config:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("configuration must be a TOML table")
-    allowed = {"query", "model", "base_url", "policy", "max_messages", "body_limit", "cache", "rules"}
+    allowed = {
+        "query", "model", "base_url", "policy", "max_messages", "body_limit", "cache", "rules", "labels",
+    }
     unknown = set(data) - allowed
     if unknown:
         raise ValueError(f"unknown configuration keys: {', '.join(sorted(unknown))}")
@@ -78,6 +92,22 @@ def load_config(path: Path) -> Config:
     cache_value = data.get("cache", "~/.cache/mu-sieve/cache.sqlite3")
     if not isinstance(cache_value, str) or not cache_value.strip():
         raise ValueError("cache must be a non-empty string")
+
+    labels_data = data.get("labels", {})
+    if not isinstance(labels_data, dict):
+        raise ValueError("labels must be a table")
+    unknown_labels = set(labels_data) - {"enabled", "prefix", "plan_dir"}
+    if unknown_labels:
+        raise ValueError(f"unknown label keys: {', '.join(sorted(unknown_labels))}")
+    enabled = labels_data.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("labels.enabled must be a boolean")
+    prefix = labels_data.get("prefix", "mu-sieve")
+    if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", prefix):
+        raise ValueError("labels.prefix must match [A-Za-z0-9][A-Za-z0-9._-]*")
+    plan_dir = labels_data.get("plan_dir", str(default_plan_dir()))
+    if not isinstance(plan_dir, str) or not plan_dir.strip():
+        raise ValueError("labels.plan_dir must be a non-empty string")
 
     rules_data = data.get("rules", [])
     if not isinstance(rules_data, list):
@@ -116,4 +146,5 @@ def load_config(path: Path) -> Config:
         body_limit=positive_int("body_limit", 8000),
         cache=Path(cache_value).expanduser(),
         rules=tuple(rules),
+        labels=LabelConfig(enabled, prefix, Path(plan_dir).expanduser()),
     )
