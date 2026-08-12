@@ -39,8 +39,18 @@ def test_rejects_invalid_duration(value: str):
         parse_duration(value)
 
 
-def test_rejects_remote_endpoint(tmp_path: Path):
-    text = BASE_CONFIG.replace("http://127.0.0.1:11434/v1", "https://example.com/v1")
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://example.com/v1",
+        "http://example.com/v1",
+        "http://user:pass@127.0.0.1:11434/v1",
+        "http://localhost/v1",
+        "http://127.0.0.1:not-a-port/v1",
+    ],
+)
+def test_rejects_unsafe_endpoint(tmp_path: Path, endpoint: str):
+    text = BASE_CONFIG.replace("http://127.0.0.1:11434/v1", endpoint)
     with pytest.raises(ValueError):
         load_config(write_config(tmp_path, text))
 
@@ -49,8 +59,12 @@ def test_rejects_remote_endpoint(tmp_path: Path):
     "extra",
     [
         "max_messages = 0\n",
+        "max_messages = true\n",
         '[[rules]]\nname = "empty"\n',
         '[[rules]]\nname = "bad"\nsubject = "["\n',
+        "unknown = true\n",
+        '[[rules]]\nname = "unknown"\nsubject = "x"\nunknown = true\n',
+        '[[rules]]\nname = "same"\nsubject = "x"\n[[rules]]\nname = "same"\nbody = "x"\n',
     ],
 )
 def test_rejects_invalid_values(tmp_path: Path, extra: str):

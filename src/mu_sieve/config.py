@@ -60,7 +60,7 @@ def load_config(path: Path) -> Config:
         port = endpoint.port
     except ValueError as exc:
         raise ValueError("base_url must be a valid local HTTP endpoint") from exc
-    if endpoint.scheme != "http" or endpoint.username or endpoint.password or not host or (port is not None and not 1 <= port <= 65535):
+    if endpoint.scheme != "http" or endpoint.username or endpoint.password or not host or port is None or not 1 <= port <= 65535:
         raise ValueError("base_url must be an HTTP loopback endpoint with a valid port")
     try:
         is_loopback = ipaddress.ip_address(host).is_loopback
