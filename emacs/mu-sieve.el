@@ -64,6 +64,13 @@
 (defvar-local mu-sieve--reconciled nil)
 (defvar mu-sieve--review-buffer nil
   "Headers buffer awaiting mu-sieve reconciliation.")
+(defvar mu-sieve--window-state nil
+  "Window state saved before opening a mu-sieve review.")
+(defvar mu-sieve--saved-headers-buffer-name-func nil)
+(defvar mu-sieve--headers-buffer-name-func-active nil)
+
+(defconst mu-sieve--headers-buffer-name "*mu-sieve-headers*")
+(defconst mu-sieve--view-buffer-name "*mu-sieve-view*")
 
 (defconst mu-sieve--run-id-regexp
   "\\`[0-9]\\{8\\}T[0-9]\\{6\\}Z-[0-9a-f]+\\'")
@@ -162,15 +169,56 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-r") #'mu-sieve-show-reason)
     (define-key map (kbd "g") #'mu-sieve-review-refresh)
+    (define-key map (kbd "q") #'mu-sieve-quit)
     map)
   "Keymap used in mu-sieve review buffers.")
+
+(defvar-local mu-sieve--review-mode-override-map nil)
+(defvar-local mu-sieve--previous-review-mode-override nil)
 
 (define-minor-mode mu-sieve-review-mode
   "Minor mode for mu-sieve review headers buffers."
   :lighter " Sieve"
   :keymap mu-sieve-review-mode-map
-  (when mu-sieve-review-mode
-    (setq-local mu4e-headers-leave-behavior 'ignore)))
+  (if mu-sieve-review-mode
+      (let ((map (or mu-sieve--review-mode-override-map
+                     (copy-keymap mu-sieve-review-mode-map))))
+        (unless mu-sieve--review-mode-override-map
+          (setq-local mu-sieve--previous-review-mode-override
+                      (assq 'mu-sieve-review-mode minor-mode-overriding-map-alist)))
+        (define-key map (kbd "q") #'mu-sieve-quit)
+        (setq-local mu-sieve--review-mode-override-map map
+                    minor-mode-overriding-map-alist
+                    (cons (cons 'mu-sieve-review-mode map)
+                          (cl-remove-if
+                           (lambda (entry) (eq (car entry) 'mu-sieve-review-mode))
+                           minor-mode-overriding-map-alist))))
+    (when mu-sieve--review-mode-override-map
+      (setq-local minor-mode-overriding-map-alist
+                  (append (when mu-sieve--previous-review-mode-override
+                            (list mu-sieve--previous-review-mode-override))
+                          (cl-remove-if
+                           (lambda (entry) (eq (car entry) 'mu-sieve-review-mode))
+                           minor-mode-overriding-map-alist))
+                  mu-sieve--review-mode-override-map nil
+                  mu-sieve--previous-review-mode-override nil))))
+
+(defun mu-sieve--activate-headers-buffer-name ()
+  "Route the pending asynchronous mu4e search to the review buffer."
+  (unless mu-sieve--headers-buffer-name-func-active
+    (setq mu-sieve--saved-headers-buffer-name-func
+          mu4e-headers-buffer-name-func
+          mu-sieve--headers-buffer-name-func-active t))
+  (setq mu4e-headers-buffer-name-func
+        (lambda () mu-sieve--headers-buffer-name)))
+
+(defun mu-sieve--restore-headers-buffer-name ()
+  "Restore the headers-buffer naming function saved for this review."
+  (when mu-sieve--headers-buffer-name-func-active
+    (setq mu4e-headers-buffer-name-func
+          mu-sieve--saved-headers-buffer-name-func
+          mu-sieve--saved-headers-buffer-name-func nil
+          mu-sieve--headers-buffer-name-func-active nil)))
 
 (defun mu-sieve--unregister-headers-found (buffer)
   "Remove found-hook registrations associated with BUFFER."
@@ -178,8 +226,13 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (remove-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found t)))
-  (when (eq mu-sieve--review-buffer buffer)
-    (setq mu-sieve--review-buffer nil)))
+  (when (and buffer (eq mu-sieve--review-buffer buffer))
+    (setq mu-sieve--review-buffer nil)
+    (mu-sieve--restore-headers-buffer-name)))
+
+(defun mu-sieve--review-buffer-killed ()
+  "Release global review routing when its headers buffer is killed."
+  (mu-sieve--unregister-headers-found (current-buffer)))
 
 (defun mu-sieve--dispatch-headers-found ()
   "Run the pending mu-sieve callback in its headers buffer."
@@ -209,46 +262,92 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
            (setq invalid t))
          (puthash path t seen))))
     ;; `mu4e-headers-found-hook' runs only after all results are received.
-    (unless (and (not invalid)
-                 (= count (hash-table-count mu-sieve--by-path)))
+    (when (and (not invalid)
+               (= count (hash-table-count mu-sieve--by-path)))
       (mu-sieve--unregister-headers-found (current-buffer))
-      (user-error "mu-sieve search results do not exactly match the plan"))
-    (mu-sieve--unregister-headers-found (current-buffer))
-    (setq mu-sieve--reconciled t)
-    (setq mu-sieve--docids (make-hash-table :test #'equal))
-    (mu4e-headers-for-each
-     (lambda (message)
-       (let* ((path (plist-get message :path))
-              (row (gethash path mu-sieve--by-path)))
-         (puthash path (plist-get message :docid) mu-sieve--docids)
-         (when (and (equal (plist-get row :action) "trash")
-                    (not (equal (plist-get row :source) "error")))
-           (mu4e-mark-at-point 'trash (mu4e-get-trash-folder message))))))))
+      (setq mu-sieve--reconciled t)
+      (setq mu-sieve--docids (make-hash-table :test #'equal))
+      (mu4e-headers-for-each
+       (lambda (message)
+         (let* ((path (plist-get message :path))
+                (row (gethash path mu-sieve--by-path)))
+           (puthash path (plist-get message :docid) mu-sieve--docids)
+           (when (and (equal (plist-get row :action) "trash")
+                      (not (equal (plist-get row :source) "error")))
+             (mu4e-mark-at-point 'trash (mu4e-get-trash-folder message)))))))))
+
+(defun mu-sieve--save-window-state ()
+  "Save the current layout before the first active review."
+  (unless mu-sieve--window-state
+    (setq mu-sieve--window-state (window-state-get))))
+
+(defun mu-sieve-quit ()
+  "Restore the layout saved before review and close only review buffers."
+  (interactive)
+  (when mu-sieve--window-state
+    (window-state-put mu-sieve--window-state)
+    (setq mu-sieve--window-state nil))
+  (mu-sieve--unregister-headers-found mu-sieve--review-buffer)
+  (dolist (name (list mu-sieve--headers-buffer-name mu-sieve--view-buffer-name))
+    (when-let ((buffer (get-buffer name)))
+      (kill-buffer buffer))))
+
+(defun mu-sieve--setup-review-buffer (headers file plan)
+  "Install PLAN's review state in HEADERS after mu4e resets the mode."
+  (unless (buffer-live-p headers)
+    (user-error "mu-sieve could not create its review headers buffer"))
+  (with-current-buffer headers
+    (setq-local mu-sieve--plan-file file
+                mu-sieve--run-id (plist-get plan :run-id)
+                mu-sieve--by-path (plist-get plan :by-path)
+                mu-sieve--by-message-id (plist-get plan :by-message-id)
+                mu-sieve--docids nil
+                mu-sieve--reconciled nil
+                mu4e-headers-fields
+                (cons (cons :mu-sieve mu-sieve-review-column-width)
+                      (cl-remove :mu-sieve mu4e-headers-fields :key #'car))
+                mu4e-view-buffer-name-func
+                (lambda (_headers) mu-sieve--view-buffer-name)
+                mu4e-split-view 'single-window)
+    (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
+    (add-hook 'kill-buffer-hook #'mu-sieve--review-buffer-killed nil t)
+    (mu-sieve-review-mode 1))
+  (setq mu-sieve--review-buffer headers)
+  (add-hook 'mu4e-headers-found-hook #'mu-sieve--dispatch-headers-found))
 
 (defun mu-sieve-review (file)
   "Open FILE in a mu4e headers buffer for review."
   (interactive (list (read-file-name "mu-sieve plan: "
                                      (expand-file-name "pending" mu-sieve-plan-directory))))
   (let ((plan (mu-sieve--read-plan file)))
-    (let ((mu4e-headers-leave-behavior 'ignore))
-      (mu4e-search (format "label:%s-run-%s" mu-sieve-label-prefix
-                           (plist-get plan :run-id))))
-    (let ((headers (mu4e-get-headers-buffer)))
-      (mu-sieve--unregister-headers-found mu-sieve--review-buffer)
-      (with-current-buffer headers
-        (setq-local mu-sieve--plan-file file
-                    mu-sieve--run-id (plist-get plan :run-id)
-                    mu-sieve--by-path (plist-get plan :by-path)
-                    mu-sieve--by-message-id (plist-get plan :by-message-id)
-                    mu-sieve--docids nil
-                    mu-sieve--reconciled nil
-                    mu4e-headers-fields
-                    (cons (cons :mu-sieve mu-sieve-review-column-width)
-                          (cl-remove :mu-sieve mu4e-headers-fields :key #'car)))
-        (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
-        (mu-sieve-review-mode 1))
-      (setq mu-sieve--review-buffer headers)
-      (add-hook 'mu4e-headers-found-hook #'mu-sieve--dispatch-headers-found))))
+    (mu-sieve--save-window-state)
+    (mu-sieve--unregister-headers-found mu-sieve--review-buffer)
+    (mu-sieve--activate-headers-buffer-name)
+    (delete-other-windows)
+    (let* ((configured nil)
+           (headers nil)
+           (setup (lambda (_query)
+                    (unless configured
+                      (setq configured t)
+                      (setq headers
+                            (mu4e-get-headers-buffer
+                             mu-sieve--headers-buffer-name t))
+                      (mu-sieve--setup-review-buffer
+                       headers file plan)))))
+      (condition-case error
+          (progn
+            (let ((mu4e-search-hook (cons setup mu4e-search-hook))
+                  (mu4e-headers-leave-behavior 'ignore))
+              (mu4e-search (format "label:%s-run-%s" mu-sieve-label-prefix
+                                 (plist-get plan :run-id)))
+              ;; Compatibility fallback for test doubles and older mu4e.
+              (funcall setup nil))
+            (with-current-buffer headers
+              (setq-local mu4e-headers-leave-behavior 'ignore)))
+        (error
+         (mu-sieve--unregister-headers-found mu-sieve--review-buffer)
+         (mu-sieve--restore-headers-buffer-name)
+         (signal (car error) (cdr error)))))))
 
 (defun mu-sieve-review-refresh ()
   "Reopen the current review without executing its pending marks."

@@ -149,6 +149,31 @@
   (should (eq (lookup-key mu-sieve-review-mode-map (kbd "C-c C-r"))
               #'mu-sieve-show-reason)))
 
+(ert-deftest mu-sieve-review-mode-binds-quit-command ()
+  "Removing the dedicated review quit binding must fail this test."
+  (should (eq (lookup-key mu-sieve-review-mode-map (kbd "q"))
+              #'mu-sieve-quit)))
+
+(ert-deftest mu-sieve-review-mode-overrides-a-user-headers-quit-binding ()
+  "Review-local `q' must win without changing the user's headers map."
+  (let* ((competing (lambda () (interactive)))
+         (mu4e-headers-mode-map (copy-keymap mu4e-headers-mode-map)))
+    (define-key mu4e-headers-mode-map (kbd "q") competing)
+    (with-temp-buffer
+      (mu4e-headers-mode)
+      (should (eq (key-binding (kbd "q")) competing))
+      (mu-sieve-review-mode 1)
+      (should (eq (key-binding (kbd "q")) #'mu-sieve-quit))
+      (should (assq 'mu-sieve-review-mode minor-mode-overriding-map-alist))
+      (mu-sieve-review-mode -1)
+      (should (eq (key-binding (kbd "q")) competing)))
+    (let ((buffer (generate-new-buffer " *mu-sieve keymap cleanup*")))
+      (with-current-buffer buffer
+        (mu4e-headers-mode)
+        (mu-sieve-review-mode 1))
+      (kill-buffer buffer))
+    (should (eq (lookup-key mu4e-headers-mode-map (kbd "q")) competing))))
+
 (ert-deftest mu-sieve-public-review-commands-match-the-documented-names ()
   "Removing compatibility for the documented commands must fail this test."
   (dolist (pair '((mu-sieve-review-show-reason . mu-sieve-show-reason)
@@ -216,6 +241,103 @@
                                     mu-sieve--reconciled))
                   (should (local-variable-p variable))))))
         (kill-buffer headers)))))
+
+(ert-deftest mu-sieve-review-installs-state-before-a-synchronous-search-completes ()
+  "A fast search must find review state and hooks before reporting results."
+  (mu-sieve-test--with-plan ((mu-sieve-test--row))
+    (let* ((name mu-sieve--headers-buffer-name)
+           (old (get-buffer name))
+           (headers (or old (get-buffer-create name)))
+           (messages '((:docid 1 :path "/mail/one"
+                                 :message-id "<one@example.com>")))
+           (mu4e-headers-found-hook nil)
+           (mu4e-search-hook nil)
+           marks)
+      (unwind-protect
+          (cl-letf (((symbol-function 'mu4e-search)
+                     (lambda (query)
+                       (with-current-buffer (mu4e-get-headers-buffer nil t)
+                         (mu4e-headers-mode))
+                       (run-hook-with-args 'mu4e-search-hook query)
+                       (with-current-buffer headers
+                         (should (equal mu-sieve--plan-file file))
+                         (should (memq #'mu-sieve--headers-found
+                                       mu4e-headers-found-hook)))
+                       (with-temp-buffer
+                         (mu4e~headers-found-handler 1))))
+                    ((symbol-function 'mu4e-headers-for-each)
+                     (lambda (function)
+                       (dolist (message messages) (funcall function message))))
+                    ((symbol-function 'mu4e-get-trash-folder)
+                     (lambda (_message) "/Trash"))
+                    ((symbol-function 'mu4e-mark-at-point)
+                     (lambda (mark target)
+                       (push (list mark target (current-buffer)) marks)))
+                    ((symbol-function 'mu4e~headers-docid-at-point) #'ignore)
+                    ((symbol-function 'mu4e~header-line-format) #'ignore)
+                    ((symbol-function 'mu4e-message) #'ignore))
+            (let ((mu4e-headers-buffer-name-func nil)
+                  (mu-sieve--review-buffer nil)
+                  (mu-sieve--headers-buffer-name-func-active nil)
+                  (mu-sieve--saved-headers-buffer-name-func nil))
+              (mu-sieve-review file)
+              (with-current-buffer headers
+                (should mu-sieve--reconciled))
+              (should (equal (nreverse marks) `((trash "/Trash" ,headers))))))
+        (unless old (when (buffer-live-p headers) (kill-buffer headers)))))))
+
+(ert-deftest mu-sieve-review-uses-dedicated-buffers-and-full-frame-layout ()
+  "A review must not reuse ordinary mu4e buffers or its window layout."
+  (mu-sieve-test--with-plan ((mu-sieve-test--row))
+    (let ((headers (generate-new-buffer " *mu-sieve dedicated headers*"))
+          (saved-state (list :saved))
+          headers-name
+          deleted)
+      (unwind-protect
+          (cl-letf (((symbol-function 'window-state-get)
+                     (lambda (&rest _) saved-state))
+                    ((symbol-function 'delete-other-windows)
+                     (lambda (&rest _) (setq deleted t)))
+                    ((symbol-function 'mu4e-search)
+                     (lambda (_query)
+                       (setq headers-name
+                             (funcall mu4e-headers-buffer-name-func))
+                       (with-current-buffer headers (mu4e-headers-mode))))
+                    ((symbol-function 'mu4e-get-headers-buffer)
+                     (lambda (&rest _) headers)))
+            (let ((mu-sieve--window-state nil)
+                  (mu-sieve--review-buffer nil))
+              (mu-sieve-review file)
+              (should (equal headers-name "*mu-sieve-headers*"))
+              (should deleted)
+              (should (equal mu-sieve--window-state saved-state))
+              (with-current-buffer headers
+                (should (equal (funcall mu4e-view-buffer-name-func headers)
+                               "*mu-sieve-view*"))
+                (should (eq mu4e-split-view 'single-window)))))
+        (kill-buffer headers)))))
+
+(ert-deftest mu-sieve-quit-restores-layout-and-kills-only-dedicated-buffers ()
+  "Quit must preserve ordinary mu4e buffers while tearing down a review."
+  (let ((ordinary-headers (generate-new-buffer "*mu4e-headers*"))
+        (ordinary-view (generate-new-buffer "*mu4e-view*"))
+        (review-headers (generate-new-buffer "*mu-sieve-headers*"))
+        (review-view (generate-new-buffer "*mu-sieve-view*"))
+        restored)
+    (unwind-protect
+        (cl-letf (((symbol-function 'window-state-put)
+                   (lambda (state &rest _) (setq restored state))))
+          (let ((mu-sieve--window-state (list :saved)))
+            (mu-sieve-quit)
+            (should (equal restored '(:saved)))
+            (should (buffer-live-p ordinary-headers))
+            (should (buffer-live-p ordinary-view))
+            (should-not (buffer-live-p review-headers))
+            (should-not (buffer-live-p review-view))
+            (should-not mu-sieve--window-state)))
+      (dolist (buffer (list ordinary-headers ordinary-view
+                            review-headers review-view))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
 (ert-deftest mu-sieve-search-review-latest-selects-newest-pending-plan ()
   "Choosing an older pending plan must fail this test."
@@ -303,6 +425,49 @@
                                 mu4e-headers-found-hook))))
         (kill-buffer headers)
         (kill-buffer unrelated)))))
+
+(ert-deftest mu-sieve-search-keeps-the-dedicated-buffer-through-the-async-callback ()
+  "An ordinary headers buffer must not steal a review's async result."
+  (mu-sieve-test--with-plan ((mu-sieve-test--row))
+    (let* ((ordinary-name "*mu4e-headers*")
+           (review-name mu-sieve--headers-buffer-name)
+           (old-ordinary (get-buffer ordinary-name))
+           (old-review (get-buffer review-name))
+           (ordinary (or old-ordinary (get-buffer-create ordinary-name)))
+           (review (or old-review (get-buffer-create review-name)))
+           (messages '((:docid 1 :path "/mail/one"
+                                 :message-id "<one@example.com>")))
+           (mu4e-headers-found-hook nil)
+           marks)
+      (unwind-protect
+          (cl-letf (((symbol-function 'mu4e-search)
+                     (lambda (_query)
+                       (with-current-buffer (mu4e-get-headers-buffer nil t)
+                         (mu4e-headers-mode))))
+                    ((symbol-function 'mu4e-headers-for-each)
+                     (lambda (function)
+                       (dolist (message messages) (funcall function message))))
+                    ((symbol-function 'mu4e-get-trash-folder)
+                     (lambda (_message) "/Trash"))
+                    ((symbol-function 'mu4e-mark-at-point)
+                     (lambda (mark target)
+                       (push (list mark target (current-buffer)) marks)))
+                    ((symbol-function 'mu4e~headers-docid-at-point) #'ignore)
+                    ((symbol-function 'mu4e~header-line-format) #'ignore)
+                    ((symbol-function 'mu4e-message) #'ignore))
+            (let ((mu4e-headers-buffer-name-func nil)
+                  (mu-sieve--review-buffer nil))
+              (with-current-buffer ordinary (mu4e-headers-mode))
+              (mu-sieve-review file)
+              (should (eq mu-sieve--review-buffer review))
+              ;; The server calls this after `mu-sieve-review' has returned.
+              (with-temp-buffer
+                (mu4e~headers-found-handler 1))
+              (should (equal (nreverse marks) `((trash "/Trash" ,review))))
+              (with-current-buffer review
+                (should mu-sieve--reconciled))))
+        (unless old-ordinary (when (buffer-live-p ordinary) (kill-buffer ordinary)))
+        (unless old-review (when (buffer-live-p review) (kill-buffer review)))))))
 
 (defmacro mu-sieve-test--with-review-leave-probe (&rest body)
   "Run BODY in a real mu4e headers buffer while global leave applies marks."
@@ -407,8 +572,8 @@ Return its error, marks, reconciliation state, and hook state."
                     (memq #'mu-sieve--headers-found mu4e-headers-found-hook)))))
       (delete-file plan-file))))
 
-(ert-deftest mu-sieve-reconcile-rejects-missing-extra-and-duplicate-paths ()
-  "Weakening exact path reconciliation must fail this test."
+(ert-deftest mu-sieve-reconcile-waits-on-missing-extra-and-duplicate-paths ()
+  "Non-exact results must remain pending without marks or an error."
   (let ((rows (list (mu-sieve-test--row)
                     (mu-sieve-test--row :path "/mail/two"
                                         :message_id "<two@example.com>"))))
@@ -419,10 +584,10 @@ Return its error, marks, reconciliation state, and hook state."
                         ((:docid 1 :path "/mail/one" :message-id "<one@example.com>")
                          (:docid 2 :path "/mail/one" :message-id "<one@example.com>"))))
       (let ((result (mu-sieve-test--run-headers-found rows messages)))
-        (should (eq (car (plist-get result :error)) 'user-error))
+        (should-not (plist-get result :error))
         (should-not (plist-get result :marks))
         (should-not (plist-get result :reconciled))
-        (should-not (plist-get result :hook-installed))))))
+        (should (plist-get result :hook-installed))))))
 
 (ert-deftest mu-sieve-reconcile-does-not-use-message-id-to-admit-wrong-path ()
   "Using Message-ID fallback for reconciliation must fail this test."
@@ -430,8 +595,10 @@ Return its error, marks, reconciliation state, and hook state."
          (mu-sieve-test--run-headers-found
           (list (mu-sieve-test--row))
           '((:docid 1 :path "/mail/wrong" :message-id "<one@example.com>")))))
-    (should (eq (car (plist-get result :error)) 'user-error))
-    (should-not (plist-get result :marks))))
+    (should-not (plist-get result :error))
+    (should-not (plist-get result :marks))
+    (should-not (plist-get result :reconciled))
+    (should (plist-get result :hook-installed))))
 
 (ert-deftest mu-sieve-premark-marks-only-nonerror-trash-and-removes-hook ()
   "Marking keep/error rows, executing marks, or reapplying must fail this test."
@@ -450,6 +617,49 @@ Return its error, marks, reconciliation state, and hook state."
     (should (equal (plist-get result :marks) '((trash "/Trash/1"))))
     (should (plist-get result :reconciled))
     (should-not (plist-get result :hook-installed))))
+
+(ert-deftest mu-sieve-reconcile-waits-through-an-incomplete-found-event ()
+  "Only an exact result set may reconcile or remove a pending review."
+  (mu-sieve-test--with-plan
+      ((mu-sieve-test--row)
+       (mu-sieve-test--row :path "/mail/two" :message_id "<two@example.com>"))
+    (let* ((plan (mu-sieve--read-plan file))
+           (headers (generate-new-buffer " *mu-sieve incomplete headers*"))
+           (messages '((:docid 1 :path "/mail/one" :message-id "<one@example.com>")))
+           (mu4e-headers-found-hook nil)
+           (mu-sieve--review-buffer nil)
+           marks)
+      (unwind-protect
+          (cl-letf (((symbol-function 'mu4e-get-headers-buffer)
+                     (lambda (&rest _) headers))
+                    ((symbol-function 'mu4e-headers-for-each)
+                     (lambda (function)
+                       (dolist (message messages) (funcall function message))))
+                    ((symbol-function 'mu4e-get-trash-folder)
+                     (lambda (_message) "/Trash"))
+                    ((symbol-function 'mu4e-mark-at-point)
+                     (lambda (mark target)
+                       (push (list mark target (current-buffer)) marks))))
+            (with-current-buffer headers (mu4e-headers-mode))
+            (mu-sieve--setup-review-buffer headers file plan)
+            (run-hooks 'mu4e-headers-found-hook)
+            (should (eq mu-sieve--review-buffer headers))
+            (should-not marks)
+            (with-current-buffer headers
+              (should-not mu-sieve--reconciled)
+              (should (memq #'mu-sieve--headers-found mu4e-headers-found-hook)))
+            (setq messages
+                  '((:docid 1 :path "/mail/one" :message-id "<one@example.com>")
+                    (:docid 2 :path "/mail/two" :message-id "<two@example.com>")))
+            (run-hooks 'mu4e-headers-found-hook)
+            (should (equal (nreverse marks)
+                           `((trash "/Trash" ,headers) (trash "/Trash" ,headers))))
+            (with-current-buffer headers (should mu-sieve--reconciled))
+            (should-not mu-sieve--review-buffer)
+            (should-not (memq #'mu-sieve--dispatch-headers-found
+                              mu4e-headers-found-hook)))
+        (mu-sieve--unregister-headers-found headers)
+        (when (buffer-live-p headers) (kill-buffer headers))))))
 
 (defmacro mu-sieve-test--with-pending-plan (&rest body)
   "Run BODY with a current plan in a temporary pending directory."
