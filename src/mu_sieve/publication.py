@@ -15,7 +15,7 @@ from .mail import Message
 SCHEMA_VERSION = 1
 _MIN_MU_VERSION = (1, 12, 13)
 _PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_RUN_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]+")
+_RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]+")
 
 
 @dataclass(frozen=True)
@@ -121,7 +121,11 @@ def validate_publication(config: LabelConfig) -> None:
         if not match or tuple(map(int, match.groups())) < _MIN_MU_VERSION:
             raise RuntimeError("mu 1.12.13 or newer is required for label publication")
         _run_mu("mu labels import --help", "labels", "import", "--help")
-        _run_mu("mu label prefix probe", "labels", "import", "--dry-run", str(probe))
+        _run_mu(
+            "mu label prefix probe",
+            "labels", "update", "--dry-run", "path:/__mu_sieve_nonexistent_probe__",
+            f"--labels=+{config.prefix}-probe",
+        )
     finally:
         probe.unlink(missing_ok=True)
 

@@ -746,7 +746,10 @@ def test_validate_publication_accepts_supported_mu_and_dry_runs_probe(monkeypatc
     config = _labels(tmp_path)
     validate_publication(config)
     assert calls[:2] == [("--version",), ("labels", "import", "--help")]
-    assert calls[2][:3] == ("labels", "import", "--dry-run")
+    assert calls[2] == (
+        "labels", "update", "--dry-run", "path:/__mu_sieve_nonexistent_probe__",
+        "--labels=+review-probe",
+    )
     assert not list((config.plan_dir / "pending").iterdir())
 
 
@@ -874,7 +877,15 @@ def test_publish_rejects_duplicate_paths_before_mu(monkeypatch, tmp_path: Path, 
     mu.assert_not_called()
 
 
-@pytest.mark.parametrize("run_id", ["run-1", "../escape", "20260812T030000Z-7f31\nnext"])
+@pytest.mark.parametrize(
+    "run_id",
+    [
+        "run-1",
+        "../escape",
+        "20260812T030000Z-7f31\nnext",
+        "２０２６０８１２T０３００００Z-7f31",
+    ],
+)
 def test_publish_rejects_unsafe_run_id_before_mu(monkeypatch, tmp_path: Path, sample_message: Message, run_id: str):
     mu = Mock()
     monkeypatch.setattr("mu_sieve.publication._mu", mu)

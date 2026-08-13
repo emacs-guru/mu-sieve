@@ -6,6 +6,11 @@ max_messages = 100
 body_limit = 8000
 cache = "~/.cache/mu-sieve/cache.sqlite3"
 
+[labels]
+enabled = false
+prefix = "mu-sieve"
+plan_dir = "~/.local/state/mu-sieve/plans"
+
 [[rules]]
 name = "expired-2fa"
 older_than = "1d"

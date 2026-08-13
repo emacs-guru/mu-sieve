@@ -34,6 +34,36 @@ Exit status =0= means the scan completed (or the cache was cleared), =1= means o
 
 Qwen output must be exactly one valid classification JSON object. If Qwen returns non-JSON, Markdown fences, or another invalid object, mu-sieve does not repair it: it emits a =keep= row with =source: "error"=, does not cache the output, and exits =1= after the scan.
 
+** mu4e review (opt-in)
+
+Label publication and the Emacs review UI require =mu= and =mu4e= 1.12.13 or newer. Verify the command that cron and Emacs will use:
+
+#+begin_src sh
+PATH="$HOME/.local/bin:$PATH" mu --version
+#+end_src
+
+In Emacs, evaluate =mu4e-mu-version= (for example with =M-:=) and confirm it is also at least 1.12.13; starting mu4e verifies that its =mu= binary has the matching version. If an older system =mu= is installed, keep =$HOME/.local/bin= before it in =PATH= for both cron and Emacs. Enable publication in the configuration only after verification:
+
+#+begin_src toml
+[labels]
+enabled = true
+prefix = "mu-sieve"
+plan_dir = "~/.local/state/mu-sieve/plans"
+#+end_src
+
+Each label-enabled run still writes JSONL to stdout. It also adds one run label and one action label to each indexed message and atomically writes the same rows to =plan_dir/pending/RUN_ID.jsonl=. Labels are additive; completing or dismissing a review removes only that run's labels. Plans are retained under =completed/= or =dismissed/=.
+
+Add this repository's =emacs/= directory to =load-path=, then load the integration:
+
+#+begin_src emacs-lisp
+(add-to-list 'load-path "/absolute/path/to/mu-sieve/emacs")
+(require 'mu-sieve)
+#+end_src
+
+Run =M-x mu-sieve-review-latest=. The Sieve column shows each recommendation; use =C-c C-r= for its full reason. Trash recommendations are premarked, while error rows remain visible but are never premarked. Review normally: use =u= to unmark messages or =r= to mark them for refile, then run mu4e's native =x= to execute the marks. Finally run =M-x mu-sieve-complete= explicitly to remove the run labels and move the plan to =completed/=.
+
+=M-x mu-sieve-dismiss= removes the run labels and moves the plan to =dismissed/= without executing pending mu4e marks. Neither Python publication nor opening, completing, or dismissing an Emacs review moves or deletes Maildir messages; Maildir changes occur only when you execute native mu4e marks with =x=.
+
 ** Codex skill
 
 Codex discovers personal skills under =~/.agents/skills=. From the project root, link the bundled skill so local edits remain visible:
@@ -54,10 +84,10 @@ Restart Codex after installing it, then invoke it by asking: =Use $mu-sieve to p
 
 ** Scheduled plan
 
-Use cron only to create a reviewable recommendation file. Substitute your own absolute project path in both locations below:
+Use cron only to create reviewable recommendations. Substitute your own absolute project path in both locations below, and use the verified =mu= path when label publication is enabled:
 
 #+begin_src cron
-0 3 * * * cd /absolute/path/to/mu-sieve && uv run mu-sieve > /absolute/path/to/mu-sieve/mu-sieve.jsonl 2> /absolute/path/to/mu-sieve/mu-sieve.err
+0 3 * * * cd /absolute/path/to/mu-sieve && PATH="$HOME/.local/bin:$PATH" uv run mu-sieve > /absolute/path/to/mu-sieve/mu-sieve.jsonl 2> /absolute/path/to/mu-sieve/mu-sieve.err
 #+end_src
 
-The JSONL output and stderr are deliberately separate. The tool operates locally against the Maildir found by =mu= and the configured local Ollama endpoint; it only produces a plan and never moves or deletes mail.
+The JSONL output and stderr are deliberately separate. With labels disabled, this is the only plan. With labels enabled, the matching pending plan is also available to =mu-sieve-review-latest=. The tool operates locally against the Maildir found by =mu= and the configured local Ollama endpoint; publication itself never moves or deletes mail.
