@@ -1,0 +1,198 @@
+;;; mu-sieve.el --- Review mu-sieve plans in mu4e -*- lexical-binding: t -*-
+
+;; Copyright (C) 2026
+
+;; This file is not part of GNU Emacs.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'mu4e-headers)
+
+(defgroup mu-sieve nil
+  "Review plans produced by mu-sieve."
+  :group 'mail)
+
+(defcustom mu-sieve-plan-directory
+  (expand-file-name "mu-sieve/plans" (or (getenv "XDG_STATE_HOME")
+                                          "~/.local/state"))
+  "Directory containing pending, completed, and dismissed plans."
+  :type 'directory
+  :group 'mu-sieve)
+
+(defcustom mu-sieve-label-prefix "mu-sieve"
+  "Prefix used for mu-sieve labels."
+  :type 'string
+  :group 'mu-sieve)
+
+(defcustom mu-sieve-mu-program "mu"
+  "The mu executable."
+  :type 'string
+  :group 'mu-sieve)
+
+(defface mu-sieve-trash-face
+  '((t :inherit mu4e-warning-face))
+  "Face for trash recommendations."
+  :group 'mu-sieve)
+
+(defface mu-sieve-keep-face
+  '((t :inherit mu4e-ok-face))
+  "Face for keep recommendations."
+  :group 'mu-sieve)
+
+(defface mu-sieve-error-face
+  '((t :inherit error))
+  "Face for classification errors."
+  :group 'mu-sieve)
+
+(defvar-local mu-sieve--plan-file nil)
+(defvar-local mu-sieve--run-id nil)
+(defvar-local mu-sieve--by-path nil)
+(defvar-local mu-sieve--by-message-id nil)
+(defvar-local mu-sieve--reconciled nil)
+
+(defconst mu-sieve--run-id-regexp
+  "\\`[0-9]\\{8\\}T[0-9]\\{6\\}Z-[0-9a-f]+\\'")
+
+(defconst mu-sieve--required-fields
+  '(:schema_version :run_id :message_id :path :subject :action :reason :source))
+
+(defun mu-sieve--valid-row-p (row)
+  "Return non-nil when ROW is a complete schema-v1 plan row."
+  (and (listp row)
+       (cl-every (lambda (field) (plist-member row field)) mu-sieve--required-fields)
+       (= (plist-get row :schema_version) 1)
+       (let ((run-id (plist-get row :run_id))
+             (message-id (plist-get row :message_id))
+             (path (plist-get row :path))
+             (subject (plist-get row :subject))
+             (reason (plist-get row :reason)))
+         (and (stringp run-id)
+              (string-match-p mu-sieve--run-id-regexp run-id)
+              (stringp message-id)
+              (stringp path)
+              (file-name-absolute-p path)
+              (stringp subject)
+              (stringp reason)))
+       (member (plist-get row :action) '("keep" "trash"))
+       (member (plist-get row :source) '("rule" "llm" "cache" "error"))))
+
+(defun mu-sieve--read-plan (file)
+  "Read FILE as one validated schema-v1 JSONL plan.
+
+Return a plist containing its rows, run ID, and path and Message-ID indexes."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (let ((lines (split-string (buffer-string) "\n" nil))
+          (rows nil)
+          (by-path (make-hash-table :test #'equal))
+          (by-message-id (make-hash-table :test #'equal))
+          run-id)
+      (when (equal (car (last lines)) "")
+        (setq lines (butlast lines)))
+      (dolist (line lines)
+        (when (string-empty-p line)
+          (user-error "mu-sieve plan contains an empty row"))
+        (let ((row (condition-case nil
+                       (json-parse-string line :object-type 'plist :array-type 'list)
+                     (json-parse-error
+                      (user-error "mu-sieve plan contains invalid JSON")))))
+          (unless (mu-sieve--valid-row-p row)
+            (user-error "mu-sieve plan contains an invalid row"))
+          (let ((row-run-id (plist-get row :run_id))
+                (path (plist-get row :path))
+                (message-id (plist-get row :message_id)))
+            (when (and run-id (not (equal run-id row-run-id)))
+              (user-error "mu-sieve plan contains mixed run IDs"))
+            (when (gethash path by-path)
+              (user-error "mu-sieve plan contains duplicate paths"))
+            (setq run-id row-run-id)
+            (puthash path row by-path)
+            ;; Message IDs are not unique across Maildir copies; path is primary.
+            (when (and (not (string-empty-p message-id))
+                       (not (gethash message-id by-message-id)))
+              (puthash message-id row by-message-id))
+            (push row rows))))
+      (unless rows
+        (user-error "mu-sieve plan is empty"))
+      (list :run-id run-id :rows (nreverse rows)
+            :by-path by-path :by-message-id by-message-id))))
+
+(defun mu-sieve--lookup (message)
+  "Find MESSAGE's plan row, preferring its path over Message-ID."
+  (or (and (hash-table-p mu-sieve--by-path)
+           (gethash (plist-get message :path) mu-sieve--by-path))
+      (and (hash-table-p mu-sieve--by-message-id)
+           (gethash (plist-get message :message-id) mu-sieve--by-message-id))))
+
+(defun mu-sieve--header-value (message)
+  "Return the compact mu-sieve display value for MESSAGE."
+  (when-let* ((row (mu-sieve--lookup message))
+              (action (plist-get row :action))
+              (source (plist-get row :source)))
+    (propertize
+     (format "%s:%s" (if (equal action "trash") "T" "K")
+             (pcase source ("llm" "L") ("rule" "R") ("cache" "C") ("error" "E")))
+     'face (cond ((equal source "error") 'mu-sieve-error-face)
+                 ((equal action "trash") 'mu-sieve-trash-face)
+                 (t 'mu-sieve-keep-face))
+     'help-echo (plist-get row :reason))))
+
+(unless (assoc :mu-sieve mu4e-header-info-custom)
+  (add-to-list 'mu4e-header-info-custom
+               '(:mu-sieve . (:name "Sieve" :shortname "Sieve"
+                              :help "mu-sieve recommendation"
+                              :function mu-sieve--header-value))))
+
+(defvar mu-sieve-review-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-r") #'mu-sieve-show-reason)
+    map)
+  "Keymap used in mu-sieve review buffers.")
+
+(define-minor-mode mu-sieve-review-mode
+  "Minor mode for mu-sieve review headers buffers."
+  :lighter " Sieve"
+  :keymap mu-sieve-review-mode-map)
+
+(defun mu-sieve-review (file)
+  "Open FILE in a mu4e headers buffer for review."
+  (interactive (list (read-file-name "mu-sieve plan: "
+                                     (expand-file-name "pending" mu-sieve-plan-directory))))
+  (let ((plan (mu-sieve--read-plan file)))
+    (mu4e-search (format "label:%s-run-%s" mu-sieve-label-prefix
+                         (plist-get plan :run-id)))
+    (with-current-buffer (mu4e-get-headers-buffer)
+      (setq-local mu-sieve--plan-file file
+                  mu-sieve--run-id (plist-get plan :run-id)
+                  mu-sieve--by-path (plist-get plan :by-path)
+                  mu-sieve--by-message-id (plist-get plan :by-message-id)
+                  mu-sieve--reconciled nil
+                  mu4e-headers-fields
+                  (cons '(:mu-sieve . 4)
+                        (cl-remove :mu-sieve mu4e-headers-fields :key #'car)))
+      (mu-sieve-review-mode 1))))
+
+(defun mu-sieve-review-latest ()
+  "Open the newest pending mu-sieve plan."
+  (interactive)
+  (let ((pending (expand-file-name "pending" mu-sieve-plan-directory)))
+    (unless (file-directory-p pending)
+      (user-error "No pending mu-sieve plans"))
+    (let ((plans (directory-files pending t "\\.jsonl\\'")))
+      (unless plans
+        (user-error "No pending mu-sieve plans"))
+      (mu-sieve-review (car (sort plans #'string>))))))
+
+(defun mu-sieve-show-reason ()
+  "Show the full recommendation for the message at point."
+  (interactive)
+  (let ((row (mu-sieve--lookup (mu4e-message-at-point 'noerror))))
+    (unless row
+      (user-error "No mu-sieve recommendation for this message"))
+    (message "%s/%s: %s" (plist-get row :action) (plist-get row :source)
+             (plist-get row :reason))))
+
+(provide 'mu-sieve)
+;;; mu-sieve.el ends here
