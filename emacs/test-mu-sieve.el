@@ -360,4 +360,146 @@ Return its error, marks, reconciliation state, and hook state."
     (should (plist-get result :reconciled))
     (should-not (plist-get result :hook-installed))))
 
+(defmacro mu-sieve-test--with-pending-plan (&rest body)
+  "Run BODY with a current plan in a temporary pending directory."
+  (declare (indent 0))
+  `(let* ((root (make-temp-file "mu-sieve-plans-" t))
+          (pending (expand-file-name "pending" root))
+          (plan (expand-file-name "20260812T030000Z-7f31.jsonl" pending))
+          (mu-sieve-plan-directory root))
+     (unwind-protect
+         (progn
+           (make-directory pending)
+           (make-directory (expand-file-name "completed" root))
+           (make-directory (expand-file-name "dismissed" root))
+           (write-region "" nil plan)
+           (with-temp-buffer
+             (setq-local mu-sieve--plan-file plan
+                         mu-sieve--run-id mu-sieve-test--run-id)
+             ,@body))
+       (delete-directory root t))))
+
+(ert-deftest mu-sieve-complete-requires-a-current-pending-plan ()
+  "Missing or non-pending review state must not invoke mu."
+  (let (called)
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'process-file)
+                 (lambda (&rest _) (setq called t))))
+        (should-error (mu-sieve-complete) :type 'user-error)))
+    (should-not called)))
+
+(ert-deftest mu-sieve-complete-removes-only-current-labels-and-moves-plan ()
+  "Changing label scope, executing marks, or skipping the move must fail this test."
+  (mu-sieve-test--with-pending-plan
+    (let (prompt arguments refreshed)
+      (cl-letf (((symbol-function 'yes-or-no-p)
+                 (lambda (question) (setq prompt question) t))
+                ((symbol-function 'process-file)
+                 (lambda (_program _infile buffer _display &rest args)
+                   (setq arguments args)
+                   (with-current-buffer buffer (insert ""))
+                   0))
+                ((symbol-function 'mu4e-search-rerun)
+                 (lambda () (setq refreshed t)))
+                ((symbol-function 'mu4e-mark-execute-all)
+                 (lambda (&rest _)
+                   (ert-fail "lifecycle commands must never execute marks"))))
+        (mu-sieve-complete))
+      (should (string-match-p "normal `x`" prompt))
+      (should
+       (equal arguments
+              '("labels" "update" "label:mu-sieve-run-20260812T030000Z-7f31"
+                "--labels=-mu-sieve-run-20260812T030000Z-7f31,-mu-sieve-run-20260812T030000Z-7f31-trash,-mu-sieve-run-20260812T030000Z-7f31-keep,-mu-sieve-run-20260812T030000Z-7f31-error")))
+      (should-not (file-exists-p mu-sieve--plan-file))
+      (should (file-exists-p
+               (expand-file-name "completed/20260812T030000Z-7f31.jsonl"
+                                 mu-sieve-plan-directory)))
+      (should refreshed))))
+
+(ert-deftest mu-sieve-dismiss-removes-labels-and-moves-plan ()
+  "Dismissing must use the same scoped cleanup without executing marks."
+  (mu-sieve-test--with-pending-plan
+    (let (arguments)
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                ((symbol-function 'process-file)
+                 (lambda (_program _infile buffer _display &rest args)
+                   (setq arguments args)
+                   (with-current-buffer buffer (insert ""))
+                   0))
+                ((symbol-function 'mu4e-search-rerun) #'ignore)
+                ((symbol-function 'mu4e-mark-execute-all)
+                 (lambda (&rest _)
+                   (ert-fail "lifecycle commands must never execute marks"))))
+        (mu-sieve-dismiss))
+      (should (equal (car arguments) "labels"))
+      (should (file-exists-p
+               (expand-file-name "dismissed/20260812T030000Z-7f31.jsonl"
+                                 mu-sieve-plan-directory))))))
+
+(ert-deftest mu-sieve-complete-keeps-pending-plan-when-mu-fails ()
+  "A failed native label removal must not move the plan."
+  (mu-sieve-test--with-pending-plan
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'process-file)
+               (lambda (_program _infile buffer _display &rest _)
+                 (with-current-buffer buffer (insert "label update failed"))
+                 1)))
+      (should-error (mu-sieve-complete) :type 'user-error))
+    (should (file-exists-p mu-sieve--plan-file))
+    (should-not (file-exists-p
+                 (expand-file-name "completed/20260812T030000Z-7f31.jsonl"
+                                   mu-sieve-plan-directory)))))
+
+(ert-deftest mu-sieve-complete-keeps-pending-plan-on-mu-diagnostics ()
+  "Native diagnostics must be treated as a failed cleanup."
+  (mu-sieve-test--with-pending-plan
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'process-file)
+               (lambda (_program _infile buffer _display &rest _)
+                 (with-current-buffer buffer (insert "label update failed"))
+                 0)))
+      (should-error (mu-sieve-complete) :type 'user-error))
+    (should (file-exists-p mu-sieve--plan-file))))
+
+(ert-deftest mu-sieve-dismiss-does-not-overwrite-an-existing-destination ()
+  "A completed plan must not be replaced or have its labels cleaned again."
+  (mu-sieve-test--with-pending-plan
+    (let ((destination (expand-file-name "dismissed/20260812T030000Z-7f31.jsonl"
+                                         mu-sieve-plan-directory))
+          called)
+      (write-region "original" nil destination)
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                ((symbol-function 'process-file)
+                 (lambda (&rest _) (setq called t))))
+        (should-error (mu-sieve-dismiss) :type 'user-error))
+      (should (file-exists-p mu-sieve--plan-file))
+      (should (equal (with-temp-buffer
+                       (insert-file-contents destination)
+                       (buffer-string))
+                     "original"))
+      (should-not called))))
+
+(ert-deftest mu-sieve-quit-killing-a-review-buffer-leaves-plan-and-labels-alone ()
+  "Buffer teardown is never an implicit lifecycle operation."
+  (let* ((root (make-temp-file "mu-sieve-plans-" t))
+         (pending (expand-file-name "pending" root))
+         (plan (expand-file-name "20260812T030000Z-7f31.jsonl" pending))
+         (mu-sieve-plan-directory root)
+         (headers (generate-new-buffer " *mu-sieve quitting headers*"))
+         called)
+    (unwind-protect
+        (progn
+          (make-directory pending)
+          (write-region "" nil plan)
+          (with-current-buffer headers
+            (setq-local mu-sieve--plan-file plan
+                        mu-sieve--run-id mu-sieve-test--run-id))
+          (cl-letf (((symbol-function 'process-file)
+                     (lambda (&rest _) (setq called t))))
+            (kill-buffer headers))
+          (should (file-exists-p plan))
+          (should-not called))
+      (when (buffer-live-p headers) (kill-buffer headers))
+      (delete-directory root t))))
+
 ;;; test-mu-sieve.el ends here

@@ -251,5 +251,56 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
     (message "%s/%s: %s" (plist-get row :action) (plist-get row :source)
              (plist-get row :reason))))
 
+(defun mu-sieve--lifecycle (destination)
+  "Remove current run labels and move its pending plan to DESTINATION."
+  (let ((pending (expand-file-name "pending" mu-sieve-plan-directory)))
+    (unless (and (stringp mu-sieve--plan-file)
+                 (stringp mu-sieve--run-id)
+                 (file-exists-p mu-sieve--plan-file)
+                 (file-in-directory-p mu-sieve--plan-file pending))
+      (user-error "No current pending mu-sieve plan"))
+    (let* ((target (expand-file-name (file-name-nondirectory mu-sieve--plan-file)
+                                     (expand-file-name destination mu-sieve-plan-directory)))
+           (run (format "%s-run-%s" mu-sieve-label-prefix mu-sieve--run-id))
+           (labels (list run (concat run "-trash") (concat run "-keep")
+                         (concat run "-error"))))
+      (when (file-exists-p target)
+        (user-error "mu-sieve lifecycle destination already exists"))
+      (unless (yes-or-no-p
+               (if (equal destination "completed")
+                   "Complete this review? Run normal `x` first to execute pending marks: "
+                 "Dismiss this review without executing pending marks? "))
+        (user-error "mu-sieve lifecycle cancelled"))
+      (let ((output (generate-new-buffer " *mu-sieve labels*"))
+            status diagnostics)
+        (unwind-protect
+            (progn
+              (setq status
+                    (process-file mu-sieve-mu-program nil output nil
+                                  "labels" "update" (concat "label:" run)
+                                  (concat "--labels="
+                                          (mapconcat (lambda (label) (concat "-" label))
+                                                     labels ","))))
+              (setq diagnostics (string-trim (with-current-buffer output
+                                                (buffer-string))))
+              (unless (and (zerop status) (string-empty-p diagnostics))
+                (user-error "mu-sieve label cleanup failed: %s"
+                            (or (and (not (string-empty-p diagnostics)) diagnostics)
+                                status)))
+              (rename-file mu-sieve--plan-file target)
+              (mu4e-search-rerun)
+              (message "mu-sieve review %s" destination))
+          (kill-buffer output))))))
+
+(defun mu-sieve-complete ()
+  "Complete the current review without executing pending mu4e marks."
+  (interactive)
+  (mu-sieve--lifecycle "completed"))
+
+(defun mu-sieve-dismiss ()
+  "Dismiss the current review without executing pending mu4e marks."
+  (interactive)
+  (mu-sieve--lifecycle "dismissed"))
+
 (provide 'mu-sieve)
 ;;; mu-sieve.el ends here
