@@ -71,9 +71,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     cache = None
     failed = False
     now = datetime.now(timezone.utc)
-    run_id = make_run_id() if config.labels.enabled else None
+    run_id = None
     rows = []
     for path in paths:
+        if config.labels.enabled and run_id is None:
+            run_id = make_run_id()
         message = None
         try:
             message = read_message(path, config.body_limit)
