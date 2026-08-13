@@ -165,11 +165,14 @@
                     ((symbol-function 'mu4e-get-headers-buffer)
                      (lambda (&rest _) headers)))
             (let ((mu4e-headers-fields global-fields)
-                  (mu4e-headers-found-hook global-hook))
+                  (mu4e-headers-found-hook global-hook)
+                  (mu-sieve--review-buffer nil))
               (mu-sieve-review file)
               (should (equal query "label:mu-sieve-run-20260812T030000Z-7f31"))
               (should (equal mu4e-headers-fields global-fields))
-              (should (equal mu4e-headers-found-hook global-hook))
+              (should (memq #'mu-sieve--dispatch-headers-found
+                            mu4e-headers-found-hook))
+              (should (eq mu-sieve--review-buffer headers))
               (with-current-buffer headers
                 (should (eq major-mode 'mu4e-headers-mode))
                 (should (local-variable-p 'mu4e-headers-fields))
@@ -216,6 +219,63 @@
           (let ((mu-sieve-plan-directory root))
             (should-error (mu-sieve-review-latest) :type 'user-error)))
       (delete-directory root t))))
+
+(ert-deftest mu-sieve-search-found-callback-enters-the-review-buffer ()
+  "Running the found hook outside the headers buffer must still pre-mark it."
+  (mu-sieve-test--with-plan ((mu-sieve-test--row))
+    (let ((headers (generate-new-buffer " *mu-sieve callback headers*"))
+          (unrelated (generate-new-buffer " *mu-sieve unrelated headers*"))
+          (messages '((:docid 1 :path "/mail/one"
+                                :message-id "<one@example.com>")))
+          (mu4e-headers-found-hook nil)
+          active-headers
+          marks)
+      (unwind-protect
+          (cl-letf (((symbol-function 'mu4e-search)
+                     (lambda (_query)
+                       (with-current-buffer headers
+                         (mu4e-headers-mode))
+                       (setq active-headers headers)))
+                    ((symbol-function 'mu4e-get-headers-buffer)
+                     (lambda (&rest _) active-headers))
+                    ((symbol-function 'mu4e-headers-for-each)
+                     (lambda (function)
+                       (dolist (message messages)
+                         (funcall function message))))
+                    ((symbol-function 'mu4e-get-trash-folder)
+                     (lambda (_message) "/Trash"))
+                    ((symbol-function 'mu4e-mark-at-point)
+                     (lambda (mark target)
+                       (push (list mark target (current-buffer)) marks)))
+                    ((symbol-function 'mu4e~headers-docid-at-point)
+                     #'ignore)
+                    ((symbol-function 'mu4e~header-line-format)
+                     #'ignore)
+                    ((symbol-function 'mu4e-message)
+                     #'ignore))
+            (mu-sieve-review file)
+            ;; mu4e 1.12.15 calls the hook after leaving its headers-buffer
+            ;; `with-current-buffer'.
+            (with-current-buffer unrelated
+              (mu4e-headers-mode))
+            (setq active-headers unrelated)
+            (with-temp-buffer
+              (mu4e~headers-found-handler 1))
+            (should-not marks)
+            (with-current-buffer headers
+              (should-not mu-sieve--reconciled))
+            (setq active-headers headers)
+            (with-temp-buffer
+              (mu4e~headers-found-handler 1))
+            (should (equal marks `((trash "/Trash" ,headers))))
+            (should-not (memq #'mu-sieve--dispatch-headers-found
+                              mu4e-headers-found-hook))
+            (with-current-buffer headers
+              (should mu-sieve--reconciled)
+              (should-not (memq #'mu-sieve--headers-found
+                                mu4e-headers-found-hook))))
+        (kill-buffer headers)
+        (kill-buffer unrelated)))))
 
 (defun mu-sieve-test--run-headers-found (rows messages)
   "Run the headers-found hook for ROWS against stubbed MESSAGES.

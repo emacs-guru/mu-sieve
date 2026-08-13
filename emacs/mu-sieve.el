@@ -51,6 +51,8 @@
 (defvar-local mu-sieve--by-path nil)
 (defvar-local mu-sieve--by-message-id nil)
 (defvar-local mu-sieve--reconciled nil)
+(defvar mu-sieve--review-buffer nil
+  "Headers buffer awaiting mu-sieve reconciliation.")
 
 (defconst mu-sieve--run-id-regexp
   "\\`[0-9]\\{8\\}T[0-9]\\{6\\}Z-[0-9a-f]+\\'")
@@ -156,6 +158,29 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   :lighter " Sieve"
   :keymap mu-sieve-review-mode-map)
 
+(defun mu-sieve--unregister-headers-found (buffer)
+  "Remove found-hook registrations associated with BUFFER."
+  (remove-hook 'mu4e-headers-found-hook #'mu-sieve--dispatch-headers-found)
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (remove-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found t)))
+  (when (eq mu-sieve--review-buffer buffer)
+    (setq mu-sieve--review-buffer nil)))
+
+(defun mu-sieve--dispatch-headers-found ()
+  "Run the pending mu-sieve callback in its headers buffer."
+  (let ((headers (mu4e-get-headers-buffer)))
+    (cond ((not (buffer-live-p mu-sieve--review-buffer))
+           (mu-sieve--unregister-headers-found mu-sieve--review-buffer))
+          ((not (eq headers mu-sieve--review-buffer)))
+          ((with-current-buffer headers
+             (and mu-sieve-review-mode
+                  (memq #'mu-sieve--headers-found mu4e-headers-found-hook)))
+           (with-current-buffer headers
+             (mu-sieve--headers-found)))
+          (t
+           (mu-sieve--unregister-headers-found headers)))))
+
 (defun mu-sieve--headers-found ()
   "Reconcile the completed search with the plan and pre-mark trash rows."
   (let ((seen (make-hash-table :test #'equal))
@@ -172,9 +197,9 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
     ;; `mu4e-headers-found-hook' runs only after all results are received.
     (unless (and (not invalid)
                  (= count (hash-table-count mu-sieve--by-path)))
-      (remove-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found t)
+      (mu-sieve--unregister-headers-found (current-buffer))
       (user-error "mu-sieve search results do not exactly match the plan"))
-    (remove-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found t)
+    (mu-sieve--unregister-headers-found (current-buffer))
     (setq mu-sieve--reconciled t)
     (mu4e-headers-for-each
      (lambda (message)
@@ -190,17 +215,21 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   (let ((plan (mu-sieve--read-plan file)))
     (mu4e-search (format "label:%s-run-%s" mu-sieve-label-prefix
                          (plist-get plan :run-id)))
-    (with-current-buffer (mu4e-get-headers-buffer)
-      (setq-local mu-sieve--plan-file file
-                  mu-sieve--run-id (plist-get plan :run-id)
-                  mu-sieve--by-path (plist-get plan :by-path)
-                  mu-sieve--by-message-id (plist-get plan :by-message-id)
-                  mu-sieve--reconciled nil
-                  mu4e-headers-fields
-                  (cons '(:mu-sieve . 4)
-                        (cl-remove :mu-sieve mu4e-headers-fields :key #'car)))
-      (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
-      (mu-sieve-review-mode 1))))
+    (let ((headers (mu4e-get-headers-buffer)))
+      (mu-sieve--unregister-headers-found mu-sieve--review-buffer)
+      (with-current-buffer headers
+        (setq-local mu-sieve--plan-file file
+                    mu-sieve--run-id (plist-get plan :run-id)
+                    mu-sieve--by-path (plist-get plan :by-path)
+                    mu-sieve--by-message-id (plist-get plan :by-message-id)
+                    mu-sieve--reconciled nil
+                    mu4e-headers-fields
+                    (cons '(:mu-sieve . 4)
+                          (cl-remove :mu-sieve mu4e-headers-fields :key #'car)))
+        (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
+        (mu-sieve-review-mode 1))
+      (setq mu-sieve--review-buffer headers)
+      (add-hook 'mu4e-headers-found-hook #'mu-sieve--dispatch-headers-found))))
 
 (defun mu-sieve-review-latest ()
   "Open the newest pending mu-sieve plan."
