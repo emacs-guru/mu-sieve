@@ -450,16 +450,56 @@ Return its error, marks, reconciliation state, and hook state."
                  (expand-file-name "completed/20260812T030000Z-7f31.jsonl"
                                    mu-sieve-plan-directory)))))
 
-(ert-deftest mu-sieve-complete-keeps-pending-plan-on-mu-diagnostics ()
-  "Native diagnostics must be treated as a failed cleanup."
+(ert-deftest mu-sieve-complete-allows-benign-mu-output ()
+  "Successful native output must not prevent completing the review."
   (mu-sieve-test--with-pending-plan
     (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
               ((symbol-function 'process-file)
                (lambda (_program _infile buffer _display &rest _)
-                 (with-current-buffer buffer (insert "label update failed"))
+                 (with-current-buffer buffer (insert "updated labels"))
+                 0))
+              ((symbol-function 'mu4e-search-rerun) #'ignore))
+      (mu-sieve-complete))
+    (should (file-exists-p
+             (expand-file-name "completed/20260812T030000Z-7f31.jsonl"
+                               mu-sieve-plan-directory)))))
+
+(ert-deftest mu-sieve-complete-keeps-pending-plan-on-import-failure-diagnostic ()
+  "The established failure marker must prevent a lifecycle move."
+  (mu-sieve-test--with-pending-plan
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'process-file)
+               (lambda (_program _infile buffer _display &rest _)
+                 (with-current-buffer buffer (insert "IMPORT FAILED: label update"))
                  0)))
       (should-error (mu-sieve-complete) :type 'user-error))
     (should (file-exists-p mu-sieve--plan-file))))
+
+(ert-deftest mu-sieve-complete-keeps-pending-plan-on-signal-status ()
+  "A signal-description status must be a controlled lifecycle failure."
+  (mu-sieve-test--with-pending-plan
+    (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+              ((symbol-function 'process-file)
+               (lambda (&rest _) "killed by signal")))
+      (should-error (mu-sieve-complete) :type 'user-error))
+    (should (file-exists-p mu-sieve--plan-file))))
+
+(ert-deftest mu-sieve-dismiss-rejects-a-completed-plan-without-cleanup ()
+  "Lifecycle commands must accept only the current pending plan path."
+  (mu-sieve-test--with-pending-plan
+    (let ((completed (expand-file-name "completed/20260812T030000Z-7f31.jsonl"
+                                       mu-sieve-plan-directory))
+          called)
+      (rename-file mu-sieve--plan-file completed)
+      (setq-local mu-sieve--plan-file completed)
+      (cl-letf (((symbol-function 'process-file)
+                 (lambda (&rest _) (setq called t))))
+        (should-error (mu-sieve-dismiss) :type 'user-error))
+      (should (file-exists-p completed))
+      (should-not (file-exists-p
+                   (expand-file-name "dismissed/20260812T030000Z-7f31.jsonl"
+                                     mu-sieve-plan-directory)))
+      (should-not called))))
 
 (ert-deftest mu-sieve-dismiss-does-not-overwrite-an-existing-destination ()
   "A completed plan must not be replaced or have its labels cleaned again."

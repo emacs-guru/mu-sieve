@@ -283,7 +283,9 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
                                                      labels ","))))
               (setq diagnostics (string-trim (with-current-buffer output
                                                 (buffer-string))))
-              (unless (and (zerop status) (string-empty-p diagnostics))
+              (unless (and (integerp status) (zerop status)
+                           (let ((case-fold-search t))
+                             (not (string-match-p "import failed:" diagnostics))))
                 (user-error "mu-sieve label cleanup failed: %s"
                             (or (and (not (string-empty-p diagnostics)) diagnostics)
                                 status)))
