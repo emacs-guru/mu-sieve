@@ -149,12 +149,37 @@
   (should (eq (lookup-key mu-sieve-review-mode-map (kbd "C-c C-r"))
               #'mu-sieve-show-reason)))
 
+(ert-deftest mu-sieve-public-review-commands-match-the-documented-names ()
+  "Removing compatibility for the documented commands must fail this test."
+  (dolist (pair '((mu-sieve-review-show-reason . mu-sieve-show-reason)
+                  (mu-sieve-review-complete . mu-sieve-complete)
+                  (mu-sieve-review-dismiss . mu-sieve-dismiss)))
+    (should (commandp (car pair)))
+    (should (eq (indirect-function (car pair))
+                (indirect-function (cdr pair))))))
+
+(ert-deftest mu-sieve-review-column-width-is-a-public-option ()
+  "Replacing the public column width with a literal must fail this test."
+  (should (custom-variable-p 'mu-sieve-review-column-width)))
+
+(ert-deftest mu-sieve-plan-directory-default-matches-xdg-state-layout ()
+  "Changing the shared state-directory layout must fail this test."
+  (dolist (case '(("/tmp/mu-sieve-state" . "/tmp/mu-sieve-state/mu-sieve/plans")
+                  ("" . "/tmp/mu-sieve-home/.local/state/mu-sieve/plans")
+                  (nil . "/tmp/mu-sieve-home/.local/state/mu-sieve/plans")))
+    (let ((process-environment (copy-sequence process-environment)))
+      (setenv "HOME" "/tmp/mu-sieve-home")
+      (setenv "XDG_STATE_HOME" (car case))
+      (should (equal (eval (car (get 'mu-sieve-plan-directory 'standard-value)))
+                     (cdr case))))))
+
 (ert-deftest mu-sieve-search-review-installs-local-state-field-and-hook ()
   "Dropping any buffer-local review setup must fail this test."
   (mu-sieve-test--with-plan ((mu-sieve-test--row))
     (let ((headers (generate-new-buffer " *mu-sieve headers*"))
           (global-fields '((:subject . nil)))
           (global-hook '(ignore))
+          (mu-sieve-review-column-width 7)
           query)
       (unwind-protect
           (cl-letf (((symbol-function 'mu4e-search)
@@ -176,7 +201,9 @@
               (with-current-buffer headers
                 (should (eq major-mode 'mu4e-headers-mode))
                 (should (local-variable-p 'mu4e-headers-fields))
-                (should (equal (assoc :mu-sieve mu4e-headers-fields) '(:mu-sieve . 4)))
+                (should (equal (assoc :mu-sieve mu4e-headers-fields) '(:mu-sieve . 7)))
+                (should (local-variable-p 'mu4e-headers-leave-behavior))
+                (should (eq mu4e-headers-leave-behavior 'ignore))
                 (should (local-variable-p 'mu4e-headers-found-hook))
                 (should (memq #'mu-sieve--headers-found mu4e-headers-found-hook))
                 (should (equal mu-sieve--plan-file file))
@@ -276,6 +303,70 @@
                                 mu4e-headers-found-hook))))
         (kill-buffer headers)
         (kill-buffer unrelated)))))
+
+(defmacro mu-sieve-test--with-review-leave-probe (&rest body)
+  "Run BODY in a real mu4e headers buffer while global leave applies marks."
+  (declare (indent 0))
+  `(mu-sieve-test--with-plan ((mu-sieve-test--row))
+     (let ((headers (generate-new-buffer " *mu-sieve leave headers*"))
+           (mu4e-headers-found-hook nil)
+           (mu4e--search-last-query nil)
+           (mu-sieve--review-buffer nil)
+           (executions 0))
+       (unwind-protect
+           (cl-letf (((symbol-function 'mu4e--search-execute) #'ignore)
+                     ((symbol-function 'mu4e-get-headers-buffer)
+                      (lambda (&rest _) headers))
+                     ((symbol-function 'mu4e-message-at-point) #'ignore)
+                     ((symbol-function 'mu4e-mark-execute-all)
+                      (lambda (&rest _) (setq executions (1+ executions)))))
+             (with-current-buffer headers
+               (mu4e-headers-mode))
+             (let ((mu4e-headers-leave-behavior 'apply))
+               ,@body))
+         (mu-sieve--unregister-headers-found headers)
+         (when (buffer-live-p headers)
+           (with-current-buffer headers
+             (setq-local mu4e-headers-leave-behavior 'ignore))
+           (kill-buffer headers))))))
+
+(ert-deftest mu-sieve-review-search-and-reopen-never-apply-existing-marks ()
+  "Search and reopen must use mu4e's non-executing leave path."
+  (mu-sieve-test--with-review-leave-probe
+    (with-current-buffer headers
+      (puthash 1 '(trash . "/Trash") mu4e--mark-map)
+      (mu-sieve-review file)
+      (should (zerop executions))
+      (should (eq mu4e-headers-leave-behavior 'ignore))
+      (puthash 2 '(trash . "/Trash") mu4e--mark-map)
+      (mu-sieve-review file)
+      (should (zerop executions)))))
+
+(ert-deftest mu-sieve-review-refresh-never-applies-pending-marks ()
+  "Review refresh must safely rebuild local state under global apply."
+  (mu-sieve-test--with-review-leave-probe
+    (cl-letf (((symbol-function 'mu4e--search-execute)
+               (lambda (&rest _)
+                 (with-current-buffer headers
+                   (mu4e-headers-mode)))))
+      (with-current-buffer headers
+        (mu-sieve-review file)
+        (puthash 1 '(trash . "/Trash") mu4e--mark-map)
+        (should (eq (key-binding (kbd "g")) #'mu-sieve-review-refresh))
+        (call-interactively (key-binding (kbd "g")))
+        (should (zerop executions))
+        (should mu-sieve-review-mode)
+        (should (equal mu-sieve--plan-file file))
+        (should (eq mu4e-headers-leave-behavior 'ignore))))))
+
+(ert-deftest mu-sieve-review-kill-never-applies-pending-marks ()
+  "Killing a review buffer must use mu4e's non-executing leave path."
+  (mu-sieve-test--with-review-leave-probe
+    (with-current-buffer headers
+      (mu-sieve-review file)
+      (puthash 1 '(trash . "/Trash") mu4e--mark-map)
+      (kill-buffer headers))
+    (should (zerop executions))))
 
 (defun mu-sieve-test--run-headers-found (rows messages)
   "Run the headers-found hook for ROWS against stubbed MESSAGES.
@@ -391,7 +482,8 @@ Return its error, marks, reconciliation state, and hook state."
 (ert-deftest mu-sieve-complete-removes-only-current-labels-and-moves-plan ()
   "Changing label scope, executing marks, or skipping the move must fail this test."
   (mu-sieve-test--with-pending-plan
-    (let (prompt arguments refreshed)
+    (let ((mu4e-headers-leave-behavior 'apply)
+          prompt arguments)
       (cl-letf (((symbol-function 'yes-or-no-p)
                  (lambda (question) (setq prompt question) t))
                 ((symbol-function 'process-file)
@@ -400,7 +492,8 @@ Return its error, marks, reconciliation state, and hook state."
                    (with-current-buffer buffer (insert ""))
                    0))
                 ((symbol-function 'mu4e-search-rerun)
-                 (lambda () (setq refreshed t)))
+                 (lambda ()
+                   (ert-fail "lifecycle commands must not rerun the search")))
                 ((symbol-function 'mu4e-mark-execute-all)
                  (lambda (&rest _)
                    (ert-fail "lifecycle commands must never execute marks"))))
@@ -413,20 +506,22 @@ Return its error, marks, reconciliation state, and hook state."
       (should-not (file-exists-p mu-sieve--plan-file))
       (should (file-exists-p
                (expand-file-name "completed/20260812T030000Z-7f31.jsonl"
-                                 mu-sieve-plan-directory)))
-      (should refreshed))))
+                                 mu-sieve-plan-directory))))))
 
 (ert-deftest mu-sieve-dismiss-removes-labels-and-moves-plan ()
   "Dismissing must use the same scoped cleanup without executing marks."
   (mu-sieve-test--with-pending-plan
-    (let (arguments)
+    (let ((mu4e-headers-leave-behavior 'apply)
+          arguments)
       (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
                 ((symbol-function 'process-file)
                  (lambda (_program _infile buffer _display &rest args)
                    (setq arguments args)
                    (with-current-buffer buffer (insert ""))
                    0))
-                ((symbol-function 'mu4e-search-rerun) #'ignore)
+                ((symbol-function 'mu4e-search-rerun)
+                 (lambda ()
+                   (ert-fail "lifecycle commands must not rerun the search")))
                 ((symbol-function 'mu4e-mark-execute-all)
                  (lambda (&rest _)
                    (ert-fail "lifecycle commands must never execute marks"))))
@@ -435,6 +530,44 @@ Return its error, marks, reconciliation state, and hook state."
       (should (file-exists-p
                (expand-file-name "dismissed/20260812T030000Z-7f31.jsonl"
                                  mu-sieve-plan-directory))))))
+
+(ert-deftest mu-sieve-dismiss-cleans-labels-through-a-running-mu4e-server ()
+  "Spawning a locked second mu process instead of using mu4e must fail."
+  (mu-sieve-test--with-pending-plan
+    (let ((mu4e--started t)
+          (mu4e--server-process 'live)
+          (mu4e--server-buf "")
+          (events '(((:docid 1 :labels ("mu-sieve-run-20260812T030000Z-7f31")) nil)
+                    ((:docid 2 :labels ("mu-sieve-run-20260812T030000Z-7f31")) nil)
+                    ((:docid 1 :labels nil) nil)
+                    ((:docid 2 :labels nil) nil)))
+          calls)
+      (setq-local mu-sieve--reconciled t
+                  mu-sieve--by-path (make-hash-table :test #'equal)
+                  mu-sieve--docids (make-hash-table :test #'equal))
+      (puthash "/mail/one" t mu-sieve--by-path)
+      (puthash "/mail/two" t mu-sieve--by-path)
+      (puthash "/mail/one" 1 mu-sieve--docids)
+      (puthash "/mail/two" 2 mu-sieve--docids)
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                ((symbol-function 'process-live-p)
+                 (lambda (process) (eq process 'live)))
+                ((symbol-function 'mu4e--labels-update-server)
+                 (lambda (docid labels)
+                   (push (cons docid labels) calls)))
+                ((symbol-function 'accept-process-output)
+                 (lambda (&rest _)
+                   (pcase-let ((`(,message ,is-move) (pop events)))
+                     (funcall mu4e-update-func message is-move nil))))
+                ((symbol-function 'process-file)
+                 (lambda (&rest _)
+                   (ert-fail "running mu4e owns the database lock"))))
+        (mu-sieve-dismiss))
+      (should-not events)
+      (should
+       (equal (nreverse calls)
+              '((1 . "-mu-sieve-run-20260812T030000Z-7f31 -mu-sieve-run-20260812T030000Z-7f31-trash -mu-sieve-run-20260812T030000Z-7f31-keep -mu-sieve-run-20260812T030000Z-7f31-error")
+                (2 . "-mu-sieve-run-20260812T030000Z-7f31 -mu-sieve-run-20260812T030000Z-7f31-trash -mu-sieve-run-20260812T030000Z-7f31-keep -mu-sieve-run-20260812T030000Z-7f31-error")))))))
 
 (ert-deftest mu-sieve-complete-keeps-pending-plan-when-mu-fails ()
   "A failed native label removal must not move the plan."

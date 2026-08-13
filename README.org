@@ -1,6 +1,6 @@
 * mu-sieve
 
-mu-sieve plans local Maildir cleanup with =mu= and a locally configured Ollama model. It emits JSON Lines with a =keep= or =trash= recommendation for each message; v1 does not move or delete mail.
+mu-sieve plans local Maildir cleanup with =mu= and a locally configured Ollama model. It emits JSON Lines with a =keep= or =trash= recommendation for each message selected in that run; v1 does not move or delete mail.
 
 ** Install and run
 
@@ -32,7 +32,7 @@ Classifications are cached using the prompt schema version, message ID, path, se
 
 Exit status =0= means the scan completed (or the cache was cleared), =1= means one or more per-message errors were emitted as JSONL rows with =source: "error"=, and =2= means startup failed, such as an unreadable config or a failed =mu find=. Startup failures write the error to stderr and no JSONL rows.
 
-Qwen output must be exactly one valid classification JSON object. If Qwen returns non-JSON, Markdown fences, or another invalid object, mu-sieve does not repair it: it emits a =keep= row with =source: "error"=, does not cache the output, and exits =1= after the scan.
+Qwen output must contain one valid classification JSON object; a single bare =json= or unlabelled Markdown fence is accepted. If the first output is invalid, mu-sieve makes one repair attempt. If that output is also invalid, it emits a fail-safe =keep= row with =source: "error"=, does not cache the output, and exits =1= after the scan.
 
 ** mu4e review (opt-in)
 
@@ -51,7 +51,7 @@ prefix = "mu-sieve"
 plan_dir = "~/.local/state/mu-sieve/plans"
 #+end_src
 
-Each label-enabled run still writes JSONL to stdout. It also adds one run label and one action label to each indexed message and atomically writes the same rows to =plan_dir/pending/RUN_ID.jsonl=. Labels are additive; completing or dismissing a review removes only that run's labels. Plans are retained under =completed/= or =dismissed/=.
+Each label-enabled run still writes JSONL to stdout. It also adds one run label and one action label to each message selected for that run and atomically writes the same rows to =plan_dir/pending/RUN_ID.jsonl=. Labels are additive; completing or dismissing a review removes only that run's labels. Plans are retained under =completed/= or =dismissed/=.
 
 Add this repository's =emacs/= directory to =load-path=, then load the integration:
 

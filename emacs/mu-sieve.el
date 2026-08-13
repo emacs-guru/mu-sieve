@@ -10,13 +10,18 @@
 (require 'json)
 (require 'mu4e-headers)
 
+(defvar mu4e--started nil)
+
 (defgroup mu-sieve nil
   "Review plans produced by mu-sieve."
   :group 'mail)
 
 (defcustom mu-sieve-plan-directory
-  (expand-file-name "mu-sieve/plans" (or (getenv "XDG_STATE_HOME")
-                                          "~/.local/state"))
+  (let ((state-home (getenv "XDG_STATE_HOME")))
+    (expand-file-name "mu-sieve/plans"
+                      (if (string-empty-p (or state-home ""))
+                          "~/.local/state"
+                        state-home)))
   "Directory containing pending, completed, and dismissed plans."
   :type 'directory
   :group 'mu-sieve)
@@ -24,6 +29,11 @@
 (defcustom mu-sieve-label-prefix "mu-sieve"
   "Prefix used for mu-sieve labels."
   :type 'string
+  :group 'mu-sieve)
+
+(defcustom mu-sieve-review-column-width 4
+  "Width of the recommendation column in review buffers."
+  :type 'integer
   :group 'mu-sieve)
 
 (defcustom mu-sieve-mu-program "mu"
@@ -50,6 +60,7 @@
 (defvar-local mu-sieve--run-id nil)
 (defvar-local mu-sieve--by-path nil)
 (defvar-local mu-sieve--by-message-id nil)
+(defvar-local mu-sieve--docids nil)
 (defvar-local mu-sieve--reconciled nil)
 (defvar mu-sieve--review-buffer nil
   "Headers buffer awaiting mu-sieve reconciliation.")
@@ -150,13 +161,16 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
 (defvar mu-sieve-review-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-r") #'mu-sieve-show-reason)
+    (define-key map (kbd "g") #'mu-sieve-review-refresh)
     map)
   "Keymap used in mu-sieve review buffers.")
 
 (define-minor-mode mu-sieve-review-mode
   "Minor mode for mu-sieve review headers buffers."
   :lighter " Sieve"
-  :keymap mu-sieve-review-mode-map)
+  :keymap mu-sieve-review-mode-map
+  (when mu-sieve-review-mode
+    (setq-local mu4e-headers-leave-behavior 'ignore)))
 
 (defun mu-sieve--unregister-headers-found (buffer)
   "Remove found-hook registrations associated with BUFFER."
@@ -201,9 +215,12 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
       (user-error "mu-sieve search results do not exactly match the plan"))
     (mu-sieve--unregister-headers-found (current-buffer))
     (setq mu-sieve--reconciled t)
+    (setq mu-sieve--docids (make-hash-table :test #'equal))
     (mu4e-headers-for-each
      (lambda (message)
-       (let ((row (gethash (plist-get message :path) mu-sieve--by-path)))
+       (let* ((path (plist-get message :path))
+              (row (gethash path mu-sieve--by-path)))
+         (puthash path (plist-get message :docid) mu-sieve--docids)
          (when (and (equal (plist-get row :action) "trash")
                     (not (equal (plist-get row :source) "error")))
            (mu4e-mark-at-point 'trash (mu4e-get-trash-folder message))))))))
@@ -213,8 +230,9 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   (interactive (list (read-file-name "mu-sieve plan: "
                                      (expand-file-name "pending" mu-sieve-plan-directory))))
   (let ((plan (mu-sieve--read-plan file)))
-    (mu4e-search (format "label:%s-run-%s" mu-sieve-label-prefix
-                         (plist-get plan :run-id)))
+    (let ((mu4e-headers-leave-behavior 'ignore))
+      (mu4e-search (format "label:%s-run-%s" mu-sieve-label-prefix
+                           (plist-get plan :run-id))))
     (let ((headers (mu4e-get-headers-buffer)))
       (mu-sieve--unregister-headers-found mu-sieve--review-buffer)
       (with-current-buffer headers
@@ -222,14 +240,22 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
                     mu-sieve--run-id (plist-get plan :run-id)
                     mu-sieve--by-path (plist-get plan :by-path)
                     mu-sieve--by-message-id (plist-get plan :by-message-id)
+                    mu-sieve--docids nil
                     mu-sieve--reconciled nil
                     mu4e-headers-fields
-                    (cons '(:mu-sieve . 4)
+                    (cons (cons :mu-sieve mu-sieve-review-column-width)
                           (cl-remove :mu-sieve mu4e-headers-fields :key #'car)))
         (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
         (mu-sieve-review-mode 1))
       (setq mu-sieve--review-buffer headers)
       (add-hook 'mu4e-headers-found-hook #'mu-sieve--dispatch-headers-found))))
+
+(defun mu-sieve-review-refresh ()
+  "Reopen the current review without executing its pending marks."
+  (interactive)
+  (unless (stringp mu-sieve--plan-file)
+    (user-error "No current mu-sieve review"))
+  (mu-sieve-review mu-sieve--plan-file))
 
 (defun mu-sieve-review-latest ()
   "Open the newest pending mu-sieve plan."
@@ -251,6 +277,79 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
     (message "%s/%s: %s" (plist-get row :action) (plist-get row :source)
              (plist-get row :reason))))
 
+(defun mu-sieve--mu4e-server-live-p ()
+  "Return non-nil when a live mu4e server owns the database."
+  (and (bound-and-true-p mu4e--started)
+       (boundp 'mu4e--server-process)
+       (process-live-p mu4e--server-process)))
+
+(defun mu-sieve--cleanup-labels-via-server (labels)
+  "Remove LABELS through the running mu4e server and wait for completion."
+  (unless (and mu-sieve--reconciled
+               (hash-table-p mu-sieve--docids)
+               (= (hash-table-count mu-sieve--docids)
+                  (hash-table-count mu-sieve--by-path)))
+    (user-error "mu-sieve review has not reconciled its results"))
+  (let ((pending (make-hash-table :test #'eql))
+        (delta (mapconcat (lambda (label) (concat "-" label)) labels " "))
+        (old-update mu4e-update-func)
+        (old-error mu4e-error-func)
+        failure)
+    (maphash (lambda (_path docid) (puthash docid t pending)) mu-sieve--docids)
+    (unwind-protect
+        (progn
+          (setq mu4e-update-func
+                (lambda (message is-move maybe-view)
+                  (unwind-protect
+                      (when old-update
+                        (funcall old-update message is-move maybe-view))
+                    (unless is-move
+                      (when (and (plist-member message :labels)
+                                 (not (cl-intersection
+                                       labels (plist-get message :labels)
+                                       :test #'equal)))
+                        (remhash (plist-get message :docid) pending))))))
+          (setq mu4e-error-func
+                (lambda (code message)
+                  (setq failure (format "%s: %s" code message))))
+          (maphash (lambda (docid _)
+                     (mu4e--labels-update-server docid delta))
+                   pending)
+          (let ((deadline (+ (float-time) 30)))
+            (while (and (not failure)
+                        (> (hash-table-count pending) 0)
+                        (< (float-time) deadline))
+              (accept-process-output mu4e--server-process 0.05)))
+          (when (or failure (> (hash-table-count pending) 0))
+            (user-error "mu-sieve label cleanup failed: %s"
+                        (or failure "timed out waiting for mu4e"))))
+      (setq mu4e-update-func old-update
+            mu4e-error-func old-error))))
+
+(defun mu-sieve--cleanup-labels (run labels)
+  "Remove LABELS owned by RUN, using the active mu4e server when present."
+  (if (mu-sieve--mu4e-server-live-p)
+      (mu-sieve--cleanup-labels-via-server labels)
+    (let ((output (generate-new-buffer " *mu-sieve labels*"))
+          status diagnostics)
+      (unwind-protect
+          (progn
+            (setq status
+                  (process-file mu-sieve-mu-program nil output nil
+                                "labels" "update" (concat "label:" run)
+                                (concat "--labels="
+                                        (mapconcat (lambda (label) (concat "-" label))
+                                                   labels ","))))
+            (setq diagnostics (string-trim (with-current-buffer output
+                                              (buffer-string))))
+            (unless (and (integerp status) (zerop status)
+                         (let ((case-fold-search t))
+                           (not (string-match-p "import failed:" diagnostics))))
+              (user-error "mu-sieve label cleanup failed: %s"
+                          (or (and (not (string-empty-p diagnostics)) diagnostics)
+                              status))))
+        (kill-buffer output)))))
+
 (defun mu-sieve--lifecycle (destination)
   "Remove current run labels and move its pending plan to DESTINATION."
   (let ((pending (expand-file-name "pending" mu-sieve-plan-directory)))
@@ -271,28 +370,9 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
                    "Complete this review? Run normal `x` first to execute pending marks: "
                  "Dismiss this review without executing pending marks? "))
         (user-error "mu-sieve lifecycle cancelled"))
-      (let ((output (generate-new-buffer " *mu-sieve labels*"))
-            status diagnostics)
-        (unwind-protect
-            (progn
-              (setq status
-                    (process-file mu-sieve-mu-program nil output nil
-                                  "labels" "update" (concat "label:" run)
-                                  (concat "--labels="
-                                          (mapconcat (lambda (label) (concat "-" label))
-                                                     labels ","))))
-              (setq diagnostics (string-trim (with-current-buffer output
-                                                (buffer-string))))
-              (unless (and (integerp status) (zerop status)
-                           (let ((case-fold-search t))
-                             (not (string-match-p "import failed:" diagnostics))))
-                (user-error "mu-sieve label cleanup failed: %s"
-                            (or (and (not (string-empty-p diagnostics)) diagnostics)
-                                status)))
-              (rename-file mu-sieve--plan-file target)
-              (mu4e-search-rerun)
-              (message "mu-sieve review %s" destination))
-          (kill-buffer output))))))
+      (mu-sieve--cleanup-labels run labels)
+      (rename-file mu-sieve--plan-file target)
+      (message "mu-sieve review %s" destination))))
 
 (defun mu-sieve-complete ()
   "Complete the current review without executing pending mu4e marks."
@@ -303,6 +383,10 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   "Dismiss the current review without executing pending mu4e marks."
   (interactive)
   (mu-sieve--lifecycle "dismissed"))
+
+(defalias 'mu-sieve-review-show-reason #'mu-sieve-show-reason)
+(defalias 'mu-sieve-review-complete #'mu-sieve-complete)
+(defalias 'mu-sieve-review-dismiss #'mu-sieve-dismiss)
 
 (provide 'mu-sieve)
 ;;; mu-sieve.el ends here

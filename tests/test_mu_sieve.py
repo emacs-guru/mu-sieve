@@ -55,6 +55,27 @@ def test_label_config_defaults(tmp_path: Path):
     assert config.labels.plan_dir.name == "plans"
 
 
+def test_label_config_default_uses_xdg_state_home(tmp_path: Path, monkeypatch):
+    state_home = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    config = load_config(write_config(tmp_path, BASE_CONFIG))
+    assert config.labels.plan_dir == state_home / "mu-sieve/plans"
+    assert LabelConfig().plan_dir == state_home / "mu-sieve/plans"
+
+
+@pytest.mark.parametrize("xdg_state_home", [None, ""])
+def test_label_config_default_falls_back_to_local_state(
+    tmp_path: Path, monkeypatch, xdg_state_home: str | None
+):
+    if xdg_state_home is None:
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_STATE_HOME", xdg_state_home)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = load_config(write_config(tmp_path, BASE_CONFIG))
+    assert config.labels.plan_dir == tmp_path / ".local/state/mu-sieve/plans"
+
+
 def test_label_config_expands_path(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     config = load_config(write_config(tmp_path, BASE_CONFIG + '''

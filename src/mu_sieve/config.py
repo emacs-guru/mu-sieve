@@ -1,6 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 import ipaddress
+import os
 from pathlib import Path
 import re
 import tomllib
@@ -16,14 +17,15 @@ class RuleConfig:
 
 
 def default_plan_dir() -> Path:
-    return Path.home() / ".local/state/mu-sieve/plans"
+    state_home = os.environ.get("XDG_STATE_HOME")
+    return (Path(state_home) if state_home else Path.home() / ".local/state") / "mu-sieve/plans"
 
 
 @dataclass(frozen=True)
 class LabelConfig:
     enabled: bool = False
     prefix: str = "mu-sieve"
-    plan_dir: Path = default_plan_dir()
+    plan_dir: Path = field(default_factory=default_plan_dir)
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,7 @@ class Config:
     body_limit: int
     cache: Path
     rules: tuple[RuleConfig, ...]
-    labels: LabelConfig = LabelConfig()
+    labels: LabelConfig = field(default_factory=LabelConfig)
 
 
 def parse_duration(value: str) -> timedelta:
