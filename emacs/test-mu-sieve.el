@@ -149,26 +149,155 @@
   (should (eq (lookup-key mu-sieve-review-mode-map (kbd "C-c C-r"))
               #'mu-sieve-show-reason)))
 
-(ert-deftest mu-sieve-review-installs-plan-state-and-local-header-field ()
-  "Changing review setup away from the real headers buffer must fail this test."
+(ert-deftest mu-sieve-search-review-installs-local-state-field-and-hook ()
+  "Dropping any buffer-local review setup must fail this test."
   (mu-sieve-test--with-plan ((mu-sieve-test--row))
     (let ((headers (generate-new-buffer " *mu-sieve headers*"))
+          (global-fields '((:subject . nil)))
+          (global-hook '(ignore))
           query)
       (unwind-protect
           (cl-letf (((symbol-function 'mu4e-search)
-                     (lambda (value) (setq query value)))
+                     (lambda (value)
+                       (setq query value)
+                       (with-current-buffer headers
+                         (mu4e-headers-mode))))
                     ((symbol-function 'mu4e-get-headers-buffer)
                      (lambda (&rest _) headers)))
-            (let ((mu4e-headers-fields '((:subject . nil))))
+            (let ((mu4e-headers-fields global-fields)
+                  (mu4e-headers-found-hook global-hook))
               (mu-sieve-review file)
               (should (equal query "label:mu-sieve-run-20260812T030000Z-7f31"))
+              (should (equal mu4e-headers-fields global-fields))
+              (should (equal mu4e-headers-found-hook global-hook))
               (with-current-buffer headers
+                (should (eq major-mode 'mu4e-headers-mode))
                 (should (local-variable-p 'mu4e-headers-fields))
                 (should (equal (assoc :mu-sieve mu4e-headers-fields) '(:mu-sieve . 4)))
+                (should (local-variable-p 'mu4e-headers-found-hook))
+                (should (memq #'mu-sieve--headers-found mu4e-headers-found-hook))
                 (should (equal mu-sieve--plan-file file))
                 (should (equal mu-sieve--run-id mu-sieve-test--run-id))
                 (should (hash-table-p mu-sieve--by-path))
-                (should (hash-table-p mu-sieve--by-message-id)))))
+                (should (hash-table-p mu-sieve--by-message-id))
+                (should-not mu-sieve--reconciled)
+                (dolist (variable '(mu-sieve--plan-file mu-sieve--run-id
+                                    mu-sieve--by-path mu-sieve--by-message-id
+                                    mu-sieve--reconciled))
+                  (should (local-variable-p variable))))))
         (kill-buffer headers)))))
+
+(ert-deftest mu-sieve-search-review-latest-selects-newest-pending-plan ()
+  "Choosing an older pending plan must fail this test."
+  (let* ((root (make-temp-file "mu-sieve-plans-" t))
+         (pending (expand-file-name "pending" root))
+         selected)
+    (unwind-protect
+        (progn
+          (make-directory pending)
+          (dolist (name '("20260812T025959Z-old.jsonl"
+                          "20260812T030000Z-new.jsonl"))
+            (write-region "" nil (expand-file-name name pending)))
+          (cl-letf (((symbol-function 'mu-sieve-review)
+                     (lambda (file) (setq selected file))))
+            (let ((mu-sieve-plan-directory root))
+              (mu-sieve-review-latest)))
+          (should (equal selected
+                         (expand-file-name "20260812T030000Z-new.jsonl" pending))))
+      (delete-directory root t))))
+
+(ert-deftest mu-sieve-search-review-latest-errors-without-pending-plans ()
+  "Silently accepting an empty pending directory must fail this test."
+  (let* ((root (make-temp-file "mu-sieve-plans-" t))
+         (pending (expand-file-name "pending" root)))
+    (unwind-protect
+        (progn
+          (make-directory pending)
+          (let ((mu-sieve-plan-directory root))
+            (should-error (mu-sieve-review-latest) :type 'user-error)))
+      (delete-directory root t))))
+
+(defun mu-sieve-test--run-headers-found (rows messages)
+  "Run the headers-found hook for ROWS against stubbed MESSAGES.
+Return its error, marks, reconciliation state, and hook state."
+  (let ((plan-file (apply #'mu-sieve-test--write-plan rows))
+        error
+        marks)
+    (unwind-protect
+        (let ((plan (mu-sieve--read-plan plan-file)))
+          (with-temp-buffer
+            (setq-local mu-sieve--plan-file plan-file
+                        mu-sieve--run-id (plist-get plan :run-id)
+                        mu-sieve--by-path (plist-get plan :by-path)
+                        mu-sieve--by-message-id (plist-get plan :by-message-id)
+                        mu-sieve--reconciled nil)
+            (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
+            (cl-letf (((symbol-function 'mu4e-headers-for-each)
+                       (lambda (function)
+                         (dolist (message messages)
+                           (funcall function message))))
+                      ((symbol-function 'mu4e-get-trash-folder)
+                       (lambda (message)
+                         (concat "/Trash/" (number-to-string
+                                             (plist-get message :docid)))))
+                      ((symbol-function 'mu4e-mark-at-point)
+                       (lambda (mark target)
+                         (push (list mark target) marks)))
+                      ((symbol-function 'mu4e-mark-execute-all)
+                       (lambda (&rest _)
+                         (ert-fail "mu-sieve must never execute marks"))))
+              (condition-case condition
+                  (run-hooks 'mu4e-headers-found-hook)
+                (user-error (setq error condition)))
+              (list :marks (nreverse marks)
+                    :error error
+                    :reconciled mu-sieve--reconciled
+                    :hook-installed
+                    (memq #'mu-sieve--headers-found mu4e-headers-found-hook)))))
+      (delete-file plan-file))))
+
+(ert-deftest mu-sieve-reconcile-rejects-missing-extra-and-duplicate-paths ()
+  "Weakening exact path reconciliation must fail this test."
+  (let ((rows (list (mu-sieve-test--row)
+                    (mu-sieve-test--row :path "/mail/two"
+                                        :message_id "<two@example.com>"))))
+    (dolist (messages '(((:docid 1 :path "/mail/one" :message-id "<one@example.com>"))
+                        ((:docid 1 :path "/mail/one" :message-id "<one@example.com>")
+                         (:docid 2 :path "/mail/two" :message-id "<two@example.com>")
+                         (:docid 3 :path "/mail/extra" :message-id "<extra@example.com>"))
+                        ((:docid 1 :path "/mail/one" :message-id "<one@example.com>")
+                         (:docid 2 :path "/mail/one" :message-id "<one@example.com>"))))
+      (let ((result (mu-sieve-test--run-headers-found rows messages)))
+        (should (eq (car (plist-get result :error)) 'user-error))
+        (should-not (plist-get result :marks))
+        (should-not (plist-get result :reconciled))
+        (should-not (plist-get result :hook-installed))))))
+
+(ert-deftest mu-sieve-reconcile-does-not-use-message-id-to-admit-wrong-path ()
+  "Using Message-ID fallback for reconciliation must fail this test."
+  (let ((result
+         (mu-sieve-test--run-headers-found
+          (list (mu-sieve-test--row))
+          '((:docid 1 :path "/mail/wrong" :message-id "<one@example.com>")))))
+    (should (eq (car (plist-get result :error)) 'user-error))
+    (should-not (plist-get result :marks))))
+
+(ert-deftest mu-sieve-premark-marks-only-nonerror-trash-and-removes-hook ()
+  "Marking keep/error rows, executing marks, or reapplying must fail this test."
+  (let* ((rows (list (mu-sieve-test--row)
+                     (mu-sieve-test--row :path "/mail/two"
+                                         :message_id "<two@example.com>"
+                                         :action "keep")
+                     (mu-sieve-test--row :path "/mail/three"
+                                         :message_id "<three@example.com>"
+                                         :source "error")))
+         (messages '((:docid 1 :path "/mail/one" :message-id "<one@example.com>")
+                     (:docid 2 :path "/mail/two" :message-id "<two@example.com>")
+                     (:docid 3 :path "/mail/three" :message-id "<three@example.com>")))
+         (result (mu-sieve-test--run-headers-found rows messages)))
+    (should-not (plist-get result :error))
+    (should (equal (plist-get result :marks) '((trash "/Trash/1"))))
+    (should (plist-get result :reconciled))
+    (should-not (plist-get result :hook-installed))))
 
 ;;; test-mu-sieve.el ends here

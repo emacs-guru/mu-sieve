@@ -156,6 +156,33 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
   :lighter " Sieve"
   :keymap mu-sieve-review-mode-map)
 
+(defun mu-sieve--headers-found ()
+  "Reconcile the completed search with the plan and pre-mark trash rows."
+  (let ((seen (make-hash-table :test #'equal))
+        (invalid nil)
+        (count 0))
+    (mu4e-headers-for-each
+     (lambda (message)
+       (let ((path (plist-get message :path)))
+         (setq count (1+ count))
+         (when (or (gethash path seen)
+                   (not (gethash path mu-sieve--by-path)))
+           (setq invalid t))
+         (puthash path t seen))))
+    ;; `mu4e-headers-found-hook' runs only after all results are received.
+    (unless (and (not invalid)
+                 (= count (hash-table-count mu-sieve--by-path)))
+      (remove-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found t)
+      (user-error "mu-sieve search results do not exactly match the plan"))
+    (remove-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found t)
+    (setq mu-sieve--reconciled t)
+    (mu4e-headers-for-each
+     (lambda (message)
+       (let ((row (gethash (plist-get message :path) mu-sieve--by-path)))
+         (when (and (equal (plist-get row :action) "trash")
+                    (not (equal (plist-get row :source) "error")))
+           (mu4e-mark-at-point 'trash (mu4e-get-trash-folder message))))))))
+
 (defun mu-sieve-review (file)
   "Open FILE in a mu4e headers buffer for review."
   (interactive (list (read-file-name "mu-sieve plan: "
@@ -172,6 +199,7 @@ Return a plist containing its rows, run ID, and path and Message-ID indexes."
                   mu4e-headers-fields
                   (cons '(:mu-sieve . 4)
                         (cl-remove :mu-sieve mu4e-headers-fields :key #'car)))
+      (add-hook 'mu4e-headers-found-hook #'mu-sieve--headers-found nil t)
       (mu-sieve-review-mode 1))))
 
 (defun mu-sieve-review-latest ()
